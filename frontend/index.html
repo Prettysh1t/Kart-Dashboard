@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arduino Telemetry Dashboard</title>
+<link rel="stylesheet" href="vendor/leaflet.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <h1><span class="dot" id="hdrDot"></span>ARDUINO TELEMETRY DASHBOARD</h1>
+  <nav>
+    <button class="tab active" data-tab="live">LIVE</button>
+    <button class="tab" data-tab="history">HISTORY</button>
+  </nav>
+</header>
+<div id="banner" class="banner hidden"></div>
+<div id="libwarn" class="banner warn hidden">Chart.js / Leaflet not found in frontend/vendor. Run start_dashboard.bat once with internet access (or backend/fetch_vendor.py).</div>
+
+<main id="tab-live">
+  <section class="strip">
+    <div class="chip"><label>DEVICE</label><b id="stDevice">--</b><small id="stPort">--</small></div>
+    <div class="chip"><label>GPS</label><b id="stGps">--</b><small id="stSats">--</small></div>
+    <div class="chip"><label>DATA RATE</label><b id="stRate">-- Hz</b><small id="stAge">--</small></div>
+    <div class="chip"><label>RECORDING</label><b id="stRec">OFF</b><small id="stRecInfo">--</small></div>
+  </section>
+
+  <section class="panel">
+    <div class="ph"><h2>LIVE GPS MAP</h2>
+      <div class="tools"><label><input type="checkbox" id="mapFollow" checked> follow</label>
+        <button id="mapFit" class="sm">Fit track</button><button id="mapClear" class="sm">Clear track</button></div></div>
+    <div id="map" class="map"></div>
+  </section>
+
+  <section class="cards4">
+    <div class="card big" data-sec="acc"><label>G-FORCE</label><b id="cG">--</b><u>g</u></div>
+    <div class="card big" data-sec="gps"><label>SPEED</label><b id="cSpeed">--</b><u>km/h</u></div>
+    <div class="card big" data-sec="gps"><label>ALTITUDE</label><b id="cAlt">--</b><u>m</u></div>
+    <div class="card big" data-sec="gps"><label>SATELLITES</label><b id="cSats">--</b><u id="cView">in view --</u></div>
+  </section>
+
+  <section class="row2">
+    <div class="panel gpanel">
+      <div class="ph"><h2>G-FORCE</h2><button id="statReset" class="sm">Reset min/max</button></div>
+      <svg viewBox="0 0 240 150" class="gauge" id="gauge">
+        <path d="M 30 125 A 90 90 0 0 1 210 125" class="g-bg"/>
+        <path id="gArc" d="M 30 125 A 90 90 0 0 1 210 125" class="g-fg" pathLength="100" stroke-dasharray="0 100"/>
+        <g id="gTicks"></g>
+        <text x="120" y="108" id="gTxt" class="g-txt">--</text>
+        <text x="120" y="128" class="g-unit">G</text>
+      </svg>
+      <div class="xyz"><span>X <b id="gx">--</b> G</span><span>Y <b id="gy">--</b> G</span><span>Z <b id="gz">--</b> G</span></div>
+      <table class="kv">
+        <tr><td>Current</td><td><b id="sCur">--</b> G</td><td>Acceleration</td><td><b id="sMps">--</b> m/s²</td></tr>
+        <tr><td>Maximum</td><td><b id="sMax">--</b> G</td><td>Dynamic (gravity removed)</td><td><b id="sDyn">--</b> G</td></tr>
+        <tr><td>Minimum</td><td><b id="sMin">--</b> G</td><td>Average</td><td><b id="sAvg">--</b> G</td></tr>
+      </table>
+    </div>
+    <div class="panel">
+      <div class="ph"><h2>G-FORCE / ACCELEROMETER</h2><span class="muted">g</span></div>
+      <div class="chartbox"><canvas id="chAcc"></canvas></div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="ph"><h2>GYROSCOPE</h2><span class="muted">°/s</span></div>
+    <div class="chartbox"><canvas id="chGyro"></canvas></div>
+  </section>
+
+  <section class="cards6">
+    <div class="card" data-sec="acc"><label>ACC X</label><b id="vax">--</b><u>g</u></div>
+    <div class="card" data-sec="acc"><label>ACC Y</label><b id="vay">--</b><u>g</u></div>
+    <div class="card" data-sec="acc"><label>ACC Z</label><b id="vaz">--</b><u>g</u></div>
+    <div class="card" data-sec="gyro"><label>GYRO X</label><b id="vgx">--</b><u>°/s</u></div>
+    <div class="card" data-sec="gyro"><label>GYRO Y</label><b id="vgy">--</b><u>°/s</u></div>
+    <div class="card" data-sec="gyro"><label>GYRO Z</label><b id="vgz">--</b><u>°/s</u></div>
+  </section>
+
+  <section class="panel hidden" id="extraPanel"><div class="ph"><h2>ADDITIONAL SENSORS</h2></div><div class="cards6" id="extraCards"></div></section>
+
+  <section class="row3">
+    <div class="panel"><div class="ph"><h2>SYSTEM STATUS</h2></div>
+      <table class="kv st">
+        <tr><td>Arduino</td><td id="sDevice">--</td></tr><tr><td>Serial port</td><td id="sPort">--</td></tr>
+        <tr><td>Baud rate</td><td id="sBaud">--</td></tr><tr><td>GPS</td><td id="sGps">--</td></tr>
+        <tr><td>Accelerometer</td><td id="sAcc">--</td></tr><tr><td>Gyroscope</td><td id="sGyro">--</td></tr>
+        <tr><td>Data rate</td><td id="sRate">--</td></tr><tr><td>Last packet</td><td id="sAge">--</td></tr>
+        <tr><td>Packets OK / bad</td><td id="sPk">--</td></tr><tr><td>Last error</td><td id="sErr" class="small">--</td></tr>
+      </table></div>
+
+    <div class="panel"><div class="ph"><h2>SERIAL PORT</h2></div>
+      <div class="form">
+        <label>COM port <select id="portSel"></select></label>
+        <label>Baud rate <input id="baudIn" list="bauds" value="115200"><datalist id="bauds"><option>9600<option>57600<option>115200<option>230400<option>460800<option>921600</datalist></label>
+        <div class="btns"><button id="btnConnect" class="pri">Connect</button><button id="btnDisconnect">Disconnect</button>
+          <button id="btnReconnect">Reconnect</button><button id="btnRefresh">Refresh ports</button></div>
+        <small class="muted">Leave on “Auto” to detect the board automatically. “SIMULATOR” generates test data.</small>
+      </div></div>
+
+    <div class="panel"><div class="ph"><h2>DATA LOGGING</h2></div>
+      <div class="form">
+        <label>Format <select id="recFmt"><option value="csv">CSV</option><option value="json">JSON lines</option></select></label>
+        <div class="btns"><button id="recStart" class="pri">● START RECORDING</button><button id="recStop">■ STOP RECORDING</button></div>
+        <table class="kv"><tr><td>Recording</td><td id="rRec">OFF</td></tr><tr><td>Duration</td><td id="rDur">00:00:00</td></tr>
+          <tr><td>Samples</td><td id="rN">0</td></tr><tr><td>File</td><td id="rFile" class="small">--</td></tr></table>
+      </div></div>
+
+    <div class="panel"><div class="ph"><h2>PROCESSING &amp; DISPLAY</h2></div>
+      <div class="form">
+        <label>Accelerometer filter <select id="fFilter"><option value="none">None</option><option value="ema">Exponential (EMA)</option><option value="sma">Moving average</option></select></label>
+        <label>EMA alpha (0.01–1) <input id="fAlpha" type="number" step="0.05" min="0.01" max="1"></label>
+        <label>Moving-avg window <input id="fWin" type="number" min="1" max="100"></label>
+        <label>Gravity time constant (s) <input id="fTau" type="number" step="0.1" min="0.1"></label>
+        <label>Chart history (points) <input id="cHist" type="number" min="50" max="20000"></label>
+        <label>Screen refresh (Hz) <input id="cHz" type="number" min="1" max="30"></label>
+        <div class="btns"><button id="btnApply" class="pri">Apply</button></div>
+      </div></div>
+
+    <div class="panel wide"><div class="ph"><h2>DEVICE LOG</h2></div><pre id="devLog" class="log"></pre></div>
+  </section>
+</main>
+
+<main id="tab-history" class="hidden">
+  <section class="panel">
+    <div class="ph"><h2>RECORDED DATA</h2></div>
+    <div class="form inline">
+      <select id="hSel"></select><button id="hRefresh">Refresh</button><button id="hLoad" class="pri">Load</button>
+      <a id="hDl" class="btn" href="#" download>Download file</a><button id="hReset">Reset zoom</button>
+    </div>
+    <div id="hSummary" class="muted small">Select a recording and press Load. Mouse wheel = zoom, drag = pan.</div>
+  </section>
+  <section class="panel"><div class="ph"><h2>G-FORCE vs TIME</h2></div><div class="chartbox"><canvas id="hG"></canvas></div></section>
+  <section class="panel"><div class="ph"><h2>ACCELEROMETER vs TIME</h2></div><div class="chartbox"><canvas id="hA"></canvas></div></section>
+  <section class="panel"><div class="ph"><h2>GYROSCOPE vs TIME</h2></div><div class="chartbox"><canvas id="hY"></canvas></div></section>
+  <section class="panel"><div class="ph"><h2>SPEED vs TIME</h2></div><div class="chartbox"><canvas id="hS"></canvas></div></section>
+  <section class="panel"><div class="ph"><h2>GPS ROUTE</h2></div><div id="hmap" class="map"></div></section>
+</main>
+
+<script src="vendor/chart.umd.min.js"></script>
+<script src="vendor/hammer.min.js"></script>
+<script src="vendor/chartjs-plugin-zoom.min.js"></script>
+<script src="vendor/leaflet.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
