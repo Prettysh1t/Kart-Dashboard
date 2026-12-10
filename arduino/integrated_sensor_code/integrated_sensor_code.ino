@@ -582,7 +582,6 @@ void monitorTick() {
     }
   }
 }
-
 void gpsTask(void*) {
   vTaskDelay(pdMS_TO_TICKS(3000));               // let the modem finish booting (as original)
   for (;;) {
@@ -598,6 +597,7 @@ void gpsTask(void*) {
       publishGps(GPS_WAIT_FIX, false, false);
     }
     monitorTick();
+    cellurTrick();   // <--ADDED
     vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
@@ -627,6 +627,7 @@ void emitPacket() {
 
   uint8_t cs = 0;
   for (size_t i = 0; i < n && i < sizeof(b); i++) cs ^= (uint8_t)b[i];
+  cellularEnqueue(b, n);     // <-- ADDED
   if (xSemaphoreTake(outMutex, pdMS_TO_TICKS(50))) {
     Serial.write((const uint8_t*)b, n);
     Serial.printf("*%02X\n", cs);
