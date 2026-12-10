@@ -115,6 +115,11 @@ def status_ticker():
         time.sleep(0.5)
 
 
+# Under gunicorn the __main__ block never runs, so start the ticker here
+if __name__ != "__main__":
+    threading.Thread(target=status_ticker, daemon=True).start()
+
+
 # ---------------------------------------------------------------- routes
 @app.route("/")
 def index():
