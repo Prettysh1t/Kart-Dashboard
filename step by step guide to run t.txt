@@ -1,0 +1,542 @@
+give me step by step guide to run the aaplication cause 
+if i double click the start_dashboard.bat file 
+it shows that smart app control blocked the files it may be unsafe
+
+Worked for 19s
+I checked your uploaded README.md. Your application is an Arduino / ESP32 Telemetry Dashboard that uses Python Flask as the backend and a browser dashboard at http://localhost:5000.
+
+The good news is that you do not necessarily need to disable Windows Smart App Control to run it.
+
+I'll guide you through a safer manual startup method so you can avoid double-clicking the blocked .bat file.
+
+Step-by-step guide to run your application
+Step 1: Extract your application folder
+Locate your application ZIP file, if it is still compressed.
+
+Right-click it.
+
+Select Extract All.
+
+Open the extracted application folder.
+
+You should see a structure similar to this:
+
+Your_Application/
+│
+├── start_dashboard.bat
+├── README.md
+│
+├── backend/
+│   ├── app.py
+│   ├── serial_manager.py
+│   ├── sensor_processor.py
+│   └── data_logger.py
+│
+├── frontend/
+│   ├── index.html
+│   ├── style.css
+│   └── app.js
+│
+├── arduino/
+│
+└── data/
+Step 2: Install Python
+The dashboard requires Python.
+
+Visit the official Python website:
+Download Python for Windows.
+
+Download Python 3.
+
+Run the installer.
+
+Make sure you tick:
+
+Important Add Python to PATH
+5. Click Install Now.
+
+Step 3: Verify Python installation
+Press Windows + R.
+
+Type cmd.
+
+Press Enter.
+
+Type:
+
+python --version
+If that doesn't work, try:
+
+py --version
+You should see a Python version number.
+
+If Windows says Python is not recognized, restart your computer after installation and try again.
+
+Step 4: Open your application folder in Command Prompt
+Open your application folder in File Explorer.
+
+Click the address bar at the top.
+
+Type cmd.
+
+Press Enter.
+
+A Command Prompt window should open directly inside your application folder.
+
+Step 5: Check the startup script
+Instead of double-clicking start_dashboard.bat:
+
+Right-click start_dashboard.bat.
+
+Select Edit or Open with → Notepad.
+
+Read the commands inside it.
+
+The README doesn't contain the actual installation commands or Python dependency list, so I don't want to guess and give you incorrect commands.
+
+Do not disable Smart App Control or download a replacement startup script from an unknown source.
+
+Step 6: Start the dashboard
+Once the startup script's setup commands and dependencies have been verified, we can run the equivalent Python commands manually from Command Prompt.
+
+The intended application address is:
+
+Dashboard URL
+
+http://localhost:5000
+Step 7: Connect your ESP32
+According to your README:
+
+Connect your Waveshare ESP32-S3-SIM7670G-4G board using its CH343 USB-C port.
+
+Make sure the correct USB driver is installed.
+
+Close Arduino Serial Monitor.
+
+Open the dashboard.
+
+Go to the Serial Port panel.
+
+Refresh the available ports.
+
+Select the detected ESP32 port.
+
+Use baud rate 115200.
+
+If you don't have the ESP32 connected yet, select SIMULATOR in the Serial Port panel to test the dashboard.
+
+I can help you fix the Smart App Control problem properly
+Recommended next step
+Please upload these files from your application folder:
+
+start_dashboard.bat — most important.
+
+requirements.txt — if it exists.
+
+Any install.bat or other startup scripts, if present.
+
+I will inspect them and give you:
+
+The exact commands to install the required Python packages.
+
+A step-by-step method to start the Flask backend without double-clicking the BAT file.
+
+A safe way to download the required frontend libraries.
+
+Instructions to open the dashboard without disabling Windows security.
+
+My goal is to get your dashboard running without having to turn off Smart App Control.
+
+@echo off
+setlocal
+cd /d "%~dp0"
+title Arduino Telemetry Dashboard
+
+rem --- find Python ---
+set "PY="
+where py >nul 2>nul && set "PY=py -3"
+if not defined PY where python >nul 2>nul && set "PY=python"
+if not defined PY (
+  echo Python 3.9+ was not found. Install it from https://www.python.org/downloads/ ^(tick "Add python.exe to PATH"^).
+  pause & exit /b 1
+)
+
+rem --- first run: virtual environment + dependencies ---
+if not exist ".venv\Scripts\python.exe" (
+  echo Creating virtual environment...
+  %PY% -m venv .venv
+  if errorlevel 1 goto :fail
+)
+set "VPY=.venv\Scripts\python.exe"
+if not exist ".venv\deps_ok.txt" (
+  echo Installing dependencies ^(needs internet, first run only^)...
+  "%VPY%" -m pip install --disable-pip-version-check -r backend\requirements.txt
+  if errorlevel 1 goto :fail
+  echo ok> ".venv\deps_ok.txt"
+)
+
+rem --- first run: download Chart.js / Leaflet into frontend\vendor ---
+"%VPY%" backend\fetch_vendor.py
+
+rem --- start server (opens the browser, auto-detects and connects to the board) ---
+"%VPY%" backend\app.py
+pause
+exit /b 0
+
+:fail
+echo.
+echo Setup failed - see the messages above.
+pause
+exit /b 1
+…
+Perfect! Now that you've shared the contents of start_dashboard.bat, I can explain exactly how to run your application without double-clicking that file.
+
+Good news: The BAT file contains ordinary startup commands. It:
+
+Checks whether Python is installed.
+
+Creates a Python virtual environment (.venv).
+
+Installs the required packages from backend\requirements.txt.
+
+Downloads Chart.js and Leaflet into frontend\vendor.
+
+Starts the Flask dashboard.
+
+We can perform all five steps manually through Command Prompt. This avoids running the blocked BAT file.
+
+Run your dashboard manually on Windows
+Step 1: Open the application folder
+Open the folder containing start_dashboard.bat.
+
+Click the address bar in File Explorer, type:
+
+cmd
+Press Enter.
+
+Step 2: Check Python
+Run:
+
+py -3 --version
+If that doesn't work, try:
+
+python --version
+You need Python 3.9 or newer.
+
+Step 3: Create the virtual environment
+In the same Command Prompt window, execute:
+
+py -3 -m venv .venv
+If you're using python instead of py -3, execute:
+
+python -m venv .venv
+This creates the .venv folder containing an isolated Python environment.
+
+Step 4: Install the application dependencies
+Run:
+
+.venv\Scripts\python.exe -m pip install --disable-pip-version-check -r backend\requirements.txt
+This step requires an internet connection on the first installation.
+
+Wait until the installation finishes. If you see an error, don't proceed until we resolve it.
+
+Step 5: Download the frontend libraries
+Run:
+
+.venv\Scripts\python.exe backend\fetch_vendor.py
+This downloads the frontend libraries required by your dashboard.
+
+Wait for it to finish. An internet connection is required.
+
+Step 6: Start the dashboard
+Now execute:
+
+.venv\Scripts\python.exe backend\app.py
+Expected result
+Your Flask server should start, and the browser should open automatically.
+
+Step 7: Open the dashboard
+If the browser doesn't open automatically, open Chrome and enter:
+
+http://localhost:5000
+Keep the Command Prompt window running while using the dashboard.
+
+To stop the application, press Ctrl + C in that window.
+
+All commands together
+Once you've opened CMD inside your application folder, you can execute these commands one by one:
+
+py -3 --version
+
+py -3 -m venv .venv
+
+.venv\Scripts\python.exe -m pip install --disable-pip-version-check -r backend\requirements.txt
+
+.venv\Scripts\python.exe backend\fetch_vendor.py
+
+.venv\Scripts\python.exe backend\app.py
+If py -3 is unavailable but python works, use python for the version check and virtual environment creation. The remaining commands stay the same.
+
+Important: About Windows Smart App Control
+Don't turn off Smart App Control just to run this application.
+
+Only execute the Python scripts if you trust their source.
+
+Manual execution is not a security guarantee; Python can still execute unsafe code.
+
+If Windows blocks a Python script or executable too, don't try to bypass the protection. We can investigate the specific warning.
+
+Let's get your application running
+If you encounter an error, send me a screenshot of your Command Prompt.
+
+I can help you troubleshoot it step by step.
+
+One more thing: If you upload backend\requirements.txt and backend\fetch_vendor.py, I can inspect the dependencies and download process before you run them.
+
+Microsoft Windows [Version 10.0.26300.9974]
+(c) Microsoft Corporation. All rights reserved.
+
+C:\Users\anujr>python --version
+Python 3.13.14
+
+C:\Users\anujr>py --version
+Python 3.15.2
+
+C:\Users\anujr>py -3 --version
+Python 3.15.2
+
+C:\Users\anujr>py -3 -m venv .venv
+
+C:\Users\anujr>python -m venv .venv
+
+C:\Users\anujr>.venv\Scripts\python.exe -m pip install --disable-pip-version-check -r backend\requirements.txt
+ERROR: Could not open requirements file: [Errno 2] No such file or directory: 'backend\\requirements.txt'
+
+C:\Users\anujr>
+…
+Great! Python is installed correctly on your computer. We just found the problem, and it's an easy one to fix.
+
+Python detected
+Your error:
+
+ERROR: Could not open requirements file:
+No such file or directory: 'backend\requirements.txt'
+Why this happened: Your Command Prompt is currently in:
+
+C:\Users\anujr>
+But your application is stored in a different folder.
+
+The commands must be executed from the application folder, not from C:\Users\anujr.
+
+Also, you have Python 3.13 and 3.15 installed. Let's use Python 3.13 for now rather than 3.15.
+
+Step 1: Find your application folder
+Open File Explorer.
+
+Navigate to the folder containing start_dashboard.bat.
+
+Click the address bar.
+
+Press Ctrl + C to copy the folder location.
+
+For example, it might look like:
+
+C:\Users\anujr\Downloads\Arduino_Telemetry_Dashboard
+This is only an example; use your actual folder location.
+
+Step 2: Open CMD in the correct folder
+Open the application folder.
+
+Click the address bar.
+
+Type cmd.
+
+Press Enter.
+
+You should now see something like:
+
+C:\Users\anujr\Downloads\Arduino_Telemetry_Dashboard>
+Step 3: Verify the folder
+Run:
+
+dir
+You should see:
+
+start_dashboard.bat
+backend
+frontend
+arduino
+data
+Then run:
+
+dir backend
+Check whether requirements.txt is listed.
+
+Step 4: Install dependencies
+If requirements.txt exists, run these commands one at a time:
+
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install --upgrade pip
+.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+Then:
+
+.venv\Scripts\python.exe backend\fetch_vendor.py
+Finally:
+
+.venv\Scripts\python.exe backend\app.py
+Before proceeding
+Please send me the output of these two commands from your application folder:
+
+dir
+dir backend
+I'll verify that you're in the correct directory and tell you the exact next command.
+
+We'll get your telemetry dashboard running step by step!
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Microsoft Windows [Version 10.0.26300.9974]
+(c) Microsoft Corporation. All rights reserved.
+
+C:\Users\anujr\Downloads\arduino-telemetry-dashboard>dir
+ Volume in drive C is Windows-SSD
+ Volume Serial Number is 16E8-4291
+
+ Directory of C:\Users\anujr\Downloads\arduino-telemetry-dashboard
+
+12/02/2026  06:46 PM    <DIR>          .
+12/02/2026  07:23 PM    <DIR>          ..
+12/02/2026  06:46 PM    <DIR>          arduino
+12/02/2026  06:46 PM    <DIR>          backend
+12/02/2026  06:46 PM    <DIR>          data
+12/02/2026  06:46 PM    <DIR>          frontend
+12/02/2026  06:46 PM             5,003 README.md
+12/02/2026  06:46 PM             1,180 start_dashboard.bat
+               2 File(s)          6,183 bytes
+               6 Dir(s)  77,414,182,912 bytes free
+
+C:\Users\anujr\Downloads\arduino-telemetry-dashboard>dir backend
+ Volume in drive C is Windows-SSD
+ Volume Serial Number is 16E8-4291
+
+ Directory of C:\Users\anujr\Downloads\arduino-telemetry-dashboard\backend
+
+12/02/2026  06:46 PM    <DIR>          .
+12/02/2026  06:46 PM    <DIR>          ..
+12/02/2026  06:46 PM             7,182 app.py
+12/02/2026  06:46 PM             6,180 data_logger.py
+12/02/2026  06:46 PM             1,231 fetch_vendor.py
+12/02/2026  06:46 PM                25 requirements.txt
+12/02/2026  06:46 PM             8,277 sensor_processor.py
+12/02/2026  06:46 PM             8,493 serial_manager.py
+               6 File(s)         31,388 bytes
+               2 Dir(s)  77,413,928,960 bytes free
+
+C:\Users\anujr\Downloads\arduino-telemetry-dashboard>python -m venv .venv
+
+C:\Users\anujr\Downloads\arduino-telemetry-dashboard>.venv\Scripts\python.exe -m pip install --upgrade pip
+Requirement already satisfied: pip in .\.venv\Lib\site-packages (26.1.2)
+Collecting pip
+  Using cached pip-26.3-py3-none-any.whl.metadata (4.6 kB)
+Using cached pip-26.3-py3-none-any.whl (2.0 MB)
+Installing collected packages: pip
+  Attempting uninstall: pip
+    Found existing installation: pip 26.1.2
+    Uninstalling pip-26.1.2:
+      Successfully uninstalled pip-26.1.2
+Successfully installed pip-26.3
+
+C:\Users\anujr\Downloads\arduino-telemetry-dashboard>.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+Collecting flask>=3.0 (from -r backend\requirements.txt (line 1))
+  Downloading flask-3.1.3-py3-none-any.whl.metadata (3.2 kB)
+Collecting pyserial>=3.5 (from -r backend\requirements.txt (line 2))
+  Using cached pyserial-3.5-py2.py3-none-any.whl.metadata (1.6 kB)
+Collecting blinker>=1.9.0 (from flask>=3.0->-r backend\requirements.txt (line 1))
+  Downloading blinker-1.9.0-py3-none-any.whl.metadata (1.6 kB)
+Collecting click>=8.1.3 (from flask>=3.0->-r backend\requirements.txt (line 1))
+  Using cached click-8.5.1-py3-none-any.whl.metadata (2.6 kB)
+Collecting itsdangerous>=2.2.0 (from flask>=3.0->-r backend\requirements.txt (line 1))
+  Downloading itsdangerous-2.2.0-py3-none-any.whl.metadata (1.9 kB)
+Collecting jinja2>=3.1.2 (from flask>=3.0->-r backend\requirements.txt (line 1))
+  Downloading jinja2-3.1.6-py3-none-any.whl.metadata (2.9 kB)
+Collecting markupsafe>=2.1.1 (from flask>=3.0->-r backend\requirements.txt (line 1))
+  Downloading markupsafe-3.0.4-cp313-cp313-win_amd64.whl.metadata (2.8 kB)
+Collecting werkzeug>=3.1.0 (from flask>=3.0->-r backend\requirements.txt (line 1))
+  Downloading werkzeug-3.1.9-py3-none-any.whl.metadata (4.1 kB)
+Downloading flask-3.1.3-py3-none-any.whl (103 kB)
+Using cached pyserial-3.5-py2.py3-none-any.whl (90 kB)
+Downloading blinker-1.9.0-py3-none-any.whl (8.5 kB)
+Using cached click-8.5.1-py3-none-any.whl (126 kB)
+Downloading itsdangerous-2.2.0-py3-none-any.whl (16 kB)
+Downloading jinja2-3.1.6-py3-none-any.whl (134 kB)
+Downloading markupsafe-3.0.4-cp313-cp313-win_amd64.whl (14 kB)
+Downloading werkzeug-3.1.9-py3-none-any.whl (228 kB)
+Installing collected packages: pyserial, markupsafe, itsdangerous, click, blinker, werkzeug, jinja2, flask
+Successfully installed blinker-1.9.0 click-8.5.1 flask-3.1.3 itsdangerous-2.2.0 jinja2-3.1.6 markupsafe-3.0.4 pyserial-3.5 werkzeug-3.1.9
+
+C:\Users\anujr\Downloads\arduino-telemetry-dashboard>.venv\Scripts\python.exe backend\fetch_vendor.py
+Downloading chart.umd.min.js ...
+Downloading hammer.min.js ...
+Downloading chartjs-plugin-zoom.min.js ...
+Downloading leaflet.js ...
+Downloading leaflet.css ...
+
+C:\Users\anujr\Downloads\arduino-telemetry-dashboard>.venv\Scripts\python.exe backend\app.py
+
+  Telemetry dashboard: http://localhost:5000   (Ctrl+C to stop)
+
+ * Serving Flask app 'app'
+ * Debug mode: off
