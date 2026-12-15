@@ -1,0 +1,4 @@
+gunicorn
+flask>=3.0
+pyserial>=3.5
+psycopg[binary]>=3.2
