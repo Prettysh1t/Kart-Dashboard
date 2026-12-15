@@ -5,6 +5,7 @@ The serial thread never touches the web layer except through a bounded,
 drop-oldest queue per browser, so a slow tab can never stall the reader.
 """
 import argparse
+import os
 import json
 import logging
 import queue
@@ -16,6 +17,10 @@ from pathlib import Path
 
 from flask import Flask, Response, abort, jsonify, request, send_file, send_from_directory
 
+import auth
+import db
+from api_cloud import cloud_bp
+from auth import auth_bp
 from data_logger import DataLogger
 from sensor_processor import SensorProcessor
 from serial_manager import SerialManager, list_ports
@@ -26,6 +31,41 @@ SETTINGS_FILE = DATA / "settings.json"
 
 app = Flask(__name__, static_folder=None)
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
+app.register_blueprint(auth_bp)
+app.register_blueprint(cloud_bp)
+
+
+# ------------------------------------------------- cloud-mode access guard
+# Local mode (DATABASE_URL unset, or ENABLE_SERIAL=1): original behaviour,
+# no login, USB serial dashboard as before.
+# Cloud mode (DATABASE_URL set, e.g. Render): the legacy serial/control
+# routes require an ADMIN session and /api/status requires any login, so
+# the previously open API is closed. /api/status response shape is
+# unchanged; only authentication was added. Cloud data routes enforce
+# per-device permissions in api_cloud.py.
+_ADMIN_ONLY_PREFIXES = (
+    "/api/stream", "/api/ports", "/api/history", "/api/connect",
+    "/api/disconnect", "/api/reconnect", "/api/settings", "/api/stats/",
+    "/api/record/", "/api/recordings",
+)
+
+
+@app.before_request
+def cloud_access_guard():
+    if not db.cloud_mode():
+        return None
+    path = request.path
+    if path == "/api/status":
+        if auth.current_user() is None:
+            return jsonify(error="login required"), 401
+        return None
+    if path.startswith(_ADMIN_ONLY_PREFIXES):
+        user = auth.current_user()
+        if user is None:
+            return jsonify(error="login required"), 401
+        if user["role"] != "ADMIN":
+            return jsonify(error="admin access required"), 403
+    return None
 
 
 # ---------------------------------------------------------------- settings
