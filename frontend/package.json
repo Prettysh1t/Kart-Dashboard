@@ -1,0 +1,15 @@
+{
+  "dependencies": {
+    "@neondatabase/serverless": "^1.0.0"
+  },
+  "description": "Kart telemetry dashboard (static) + device ingest serverless function",
+  "engines": {
+    "node": ">=18"
+  },
+  "name": "kart-dashboard-frontend",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/ingest.test.js"
+  },
+  "version": "1.0.0"
+}

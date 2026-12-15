@@ -80,3 +80,15 @@ button.sm{padding:3px 9px;font-size:12px}
 
 @media (max-width:1100px){.cards6{grid-template-columns:repeat(3,1fr)}.row2{grid-template-columns:1fr}.cards4,.strip{grid-template-columns:repeat(2,1fr)}}
 @media (max-width:560px){main{padding:10px}.cards6{grid-template-columns:repeat(2,1fr)}.card.big b{font-size:30px}.map{height:280px}}
+
+/* Phase 6 additions */
+.loginbox{max-width:420px;margin:8vh auto}
+.loginbox input{width:100%}
+input[type=email],input[type=password],input:not([type]){background:var(--panel2);color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font:inherit}
+.devlist{display:flex;flex-wrap:wrap;gap:8px}
+.devbtn.active{border-color:var(--acc);color:var(--acc)}
+.log.tall{height:420px}
+.tablewrap{overflow-x:auto;margin-bottom:10px}
+.flags{display:flex;flex-wrap:wrap;gap:12px;color:var(--mut);font-size:13px}
+.tokenbox{display:block;background:var(--panel2);border:1px solid var(--warn);border-radius:6px;padding:10px;margin:8px 0;font-family:var(--mono);word-break:break-all}
+#view-live,#view-logs,#view-admin{display:grid;gap:14px}
