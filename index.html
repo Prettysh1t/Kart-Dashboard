@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kart Telemetry — Starkers Motorsports</title>
+<link rel="stylesheet" href="vendor/leaflet.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <h1><span class="dot" id="hdrDot"></span>KART TELEMETRY</h1>
+  <nav id="mainNav" class="hidden">
+    <button class="tab active" data-view="live">LIVE</button>
+    <button class="tab" data-view="logs">LOGS</button>
+    <button class="tab hidden" id="adminTab" data-view="admin">ADMIN</button>
+    <span class="muted small" id="userLabel"></span>
+    <button class="tab" id="logoutBtn">LOG OUT</button>
+  </nav>
+</header>
+<div id="banner" class="banner warn hidden"></div>
+
+<!-- Login: nothing else is shown or fetched while logged out -->
+<main id="loginView">
+  <section class="panel loginbox">
+    <div class="ph"><h2>LOGIN</h2></div>
+    <form id="loginForm" class="form">
+      <label>Email <input id="loginEmail" type="email" autocomplete="username" required></label>
+      <label>Password <input id="loginPass" type="password" autocomplete="current-password" required></label>
+      <div class="btns"><button class="pri" type="submit" id="loginBtn">Log in</button></div>
+      <small class="muted" id="loginMsg">Access is restricted to the administrator and explicitly authorized users.</small>
+    </form>
+  </section>
+</main>
+
+<main id="appView" class="hidden">
+  <section class="panel">
+    <div class="ph"><h2>DEVICES</h2><button class="sm" id="refreshDevices">Refresh</button></div>
+    <div id="deviceList" class="devlist"><span class="muted">Loading…</span></div>
+  </section>
+
+  <div id="view-live">
+    <section class="strip">
+      <div class="chip"><label>DEVICE</label><b id="stDevice">--</b><small id="stSeen">--</small></div>
+      <div class="chip"><label>GPS</label><b id="stGps">--</b><small id="stSats">--</small></div>
+      <div class="chip"><label>SPEED</label><b id="stSpeed">--</b><small>km/h</small></div>
+      <div class="chip"><label>DATA AGE</label><b id="stAge">--</b><small id="stStale">--</small></div>
+    </section>
+    <section class="panel">
+      <div class="ph"><h2>LIVE GPS MAP</h2><span class="muted small" id="mapNote"></span></div>
+      <div id="map" class="map"></div>
+    </section>
+    <section class="cards6">
+      <div class="card"><label>ACC X</label><b id="vax">--</b><u>g</u></div>
+      <div class="card"><label>ACC Y</label><b id="vay">--</b><u>g</u></div>
+      <div class="card"><label>ACC Z</label><b id="vaz">--</b><u>g</u></div>
+      <div class="card"><label>GYRO X</label><b id="vgx">--</b><u>°/s</u></div>
+      <div class="card"><label>GYRO Y</label><b id="vgy">--</b><u>°/s</u></div>
+      <div class="card"><label>GYRO Z</label><b id="vgz">--</b><u>°/s</u></div>
+    </section>
+    <!-- Browser-only session features: G-force, laps, CSV (no cloud storage) -->
+    <section class="panel" id="gf-gcard">
+      <div class="ph"><h2>LIVE G-FORCE — RESULTANT MAGNITUDE (INCLUDES GRAVITY)</h2>
+        <span class="small" id="gf-status">No valid accelerometer reading yet</span></div>
+      <div class="gf-grid">
+        <div class="gf-big">
+          <label>CURRENT</label>
+          <b><span id="gf-current">--</span><u> g</u></b>
+          <div class="gf-bar"><div id="gf-barfill"></div></div>
+          <small class="muted" id="gf-samples"></small>
+        </div>
+        <div class="gf-stats">
+          <div class="card"><label>MAX THIS SESSION</label><b id="gf-max">--</b><u>g</u></div>
+          <div class="card"><label>MIN THIS SESSION</label><b id="gf-min">--</b><u>g</u></div>
+          <small class="muted">√(GX²+GY²+GZ²) from live ACC X/Y/Z, already in g.
+            ~1.00 g at rest. Sensor range ±2 g per axis.</small>
+        </div>
+      </div>
+      <canvas id="gf-canvas" class="gf-canvas"></canvas>
+    </section>
+
+    <section class="panel">
+      <div class="ph"><h2>LIVE LAP COUNTER — GPS RETURN-TO-START</h2>
+        <span class="muted small">browser session only</span></div>
+      <div class="gf-grid">
+        <div class="gf-big">
+          <label>COMPLETED LAPS</label>
+          <b id="gf-lap-count">0</b>
+          <small id="gf-lap-status">Waiting for GPS…</small>
+        </div>
+        <table class="kv st">
+          <tr><td>Start position</td><td><b id="gf-start-pos">--</b></td></tr>
+          <tr><td>Current position (filtered)</td><td><b id="gf-cur-pos">--</b></td></tr>
+          <tr><td>Distance to start</td><td><b id="gf-dist">--</b></td></tr>
+          <tr><td>Current lap time</td><td><b id="gf-lap-time">--</b></td></tr>
+          <tr><td>Last lap time</td><td><b id="gf-last-lap">--</b></td></tr>
+        </table>
+      </div>
+      <small class="muted" id="gf-lap-list"></small>
+      <div class="form inline gf-controls">
+        <label class="muted small">Return radius (m)
+          <input id="gf-radius" type="number" min="5" max="50" step="1" value="15"></label>
+        <button id="gf-set-start">Set start here</button>
+        <button id="gf-reset-laps">Reset Lap Counter</button>
+      </div>
+      <small class="muted">A lap counts only after leaving the start zone and
+        returning, with GPS noise filtering and minimum lap time/distance guards.
+        Resetting laps does not affect the map, sensors or connection.</small>
+    </section>
+
+    <section class="panel">
+      <div class="ph"><h2>G-FORCE RECORDING &amp; CSV EXPORT</h2>
+        <span class="small" id="gf-rec-status">Not recording</span></div>
+      <div class="strip gf-strip">
+        <div class="chip"><label>RECORDED SAMPLES</label><b id="gf-rec-count">0</b><small>browser memory only</small></div>
+        <div class="chip"><label>RECORDING DURATION</label><b id="gf-rec-duration">00:00:00</b><small>first → last sample</small></div>
+      </div>
+      <div class="btns gf-controls">
+        <button class="pri" id="gf-start">Start Recording</button>
+        <button id="gf-stop" disabled>Stop Recording</button>
+        <button id="gf-download" disabled>Download CSV</button>
+        <button id="gf-clear">Clear Session Data</button>
+      </div>
+      <small class="muted" id="gf-rec-skipped"></small>
+      <small class="muted" id="gf-export-note"></small>
+      <small class="muted" id="gf-note"></small>
+      <small class="muted">CSV columns: Timestamp, Elapsed_Time_ms, GX, GY, GZ,
+        G_Force, Lap_Number. Generated locally in your browser (Excel-compatible);
+        nothing is uploaded or stored in the cloud. Refreshing this page discards
+        un-downloaded session data.</small>
+    </section>
+
+    <section class="panel"><div class="ph"><h2>RECENT DEVICE LOG</h2></div>
+      <pre id="devLog" class="log"></pre></section>
+  </div>
+
+  <div id="view-logs" class="hidden">
+    <section class="panel">
+      <div class="ph"><h2>DEVICE LOGS</h2></div>
+      <div class="form inline">
+        <select id="logSev"><option value="">All severities</option>
+          <option>INFO</option><option>DEBUG</option><option>SUCCESS</option>
+          <option>WARNING</option><option>ERROR</option><option>CRITICAL</option></select>
+        <input id="logQ" placeholder="Search message">
+        <button id="logLoad" class="pri">Load</button>
+        <a id="exportCsv" class="btn hidden" href="#" download>Export telemetry CSV</a>
+      </div>
+      <pre id="logOut" class="log tall"></pre>
+    </section>
+  </div>
+
+  <div id="view-admin" class="hidden">
+    <section class="panel"><div class="ph"><h2>USERS</h2><button class="sm" id="refreshUsers">Refresh</button></div>
+      <div id="userList" class="tablewrap"></div>
+      <form id="createUserForm" class="form inline">
+        <input id="cuEmail" type="email" placeholder="email" required>
+        <input id="cuName" placeholder="display name">
+        <input id="cuPass" type="password" placeholder="password (min 10)" required>
+        <select id="cuRole"><option>USER</option><option>ADMIN</option></select>
+        <button class="pri" type="submit">Create user</button>
+      </form><small class="muted" id="userMsg"></small></section>
+
+    <section class="panel"><div class="ph"><h2>DEVICES &amp; CREDENTIALS</h2></div>
+      <form id="createDeviceForm" class="form inline">
+        <input id="cdKey" placeholder="device_key e.g. kart134" required>
+        <input id="cdName" placeholder="display name">
+        <button class="pri" type="submit">Create device</button>
+      </form>
+      <div class="form inline">
+        <select id="credDevice"></select>
+        <button id="credCreate">Create credential (token shown once)</button>
+      </div>
+      <div id="credOut" class="hidden"></div>
+      <small class="muted" id="deviceMsg"></small></section>
+
+    <section class="panel"><div class="ph"><h2>PERMISSIONS</h2><button class="sm" id="refreshPerms">Refresh</button></div>
+      <div id="permList" class="tablewrap"></div>
+      <form id="permForm" class="form">
+        <div class="form inline"><select id="permUser"></select><select id="permDevice"></select></div>
+        <div class="flags" id="permFlags"></div>
+        <div class="btns"><button class="pri" type="submit">Grant / update</button></div>
+      </form><small class="muted" id="permMsg"></small></section>
+  </div>
+</main>
+
+<script src="vendor/leaflet.js"></script>
+<script src="app.js"></script>
+<script src="gforce.js"></script>
+</body>
+</html>
