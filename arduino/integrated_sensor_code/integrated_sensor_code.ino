@@ -1,670 +1,508 @@
 /*
+ * cellular_cloud.h - Phase 9 additive cloud upload for integrated_sensor_code.ino
  * ============================================================================
- *  INTEGRATED TELEMETRY FIRMWARE  -  Waveshare ESP32-S3-SIM7670G-4G
- * ============================================================================
- *  Merges (logic preserved, not rewritten):
- *    - gandacc.ino   : MPU6050 over I2C, direct registers (Wire.h only)
- *    - gps_gnss.ino  : SIM7670G GNSS via AT commands on UART1
- *  Output on USB serial (115200): one JSON line per EMIT_PERIOD_MS, e.g.
- *    {"timestamp":123456,"gps":{...},"accelerometer":{...},...}*A7
- *  "*A7" = XOR checksum of the JSON text (lets the PC drop corrupted lines).
- *  Every human-readable line starts with "# " and is ignored by the parser.
+ * Defines the two hooks the sketch already calls:
+ *   cellularEnqueue(buf,len) - from emitPacket() (loop, core 1, 20 Hz)
+ *   cellurTrick()            - from gpsTask()    (core 0, after monitorTick)
+ * plus cloudLogEnqueue() called from dbg().
  *
- *  WHY TWO TASKS?  The GPS code blocks inside sendAT() for up to 2.5 s (20 s
- *  while powering GNSS).  Run in the same loop it would freeze the 50 Hz
- *  accelerometer.  So the GPS state machine runs in its own FreeRTOS task
- *  (core 0) and publishes into a mutex-protected struct; loop() (core 1)
- *  owns the I2C bus and the USB serial output.  No peripheral is shared:
- *    I2C (GPIO13/14) -> loop only      UART1 modem (GPIO17/18) -> GPS task only
- *    USB Serial writes -> guarded by outMutex
- * ============================================================================
+ * Nothing in the original sketch is changed by this file: pins, baud rates,
+ * sensor config, Serial output and timing are untouched. All modem AT work
+ * happens inside cellurTrick() on the GPS task, so cloud commands can never
+ * collide with GNSS commands on the shared UART, and the 50 Hz IMU loop
+ * never blocks (enqueue is a short critical-section copy).
+ *
+ * Transport (hardware-proven 2026-12-15, SIM7670G-MNGV, Jio):
+ *   PDP IPV4V6 / APN jionet (PDP "IP" is registration-denied on this SIM),
+ *   raw TLS socket AT+CCHOPEN type 2 to baghira.vercel.app:443,
+ *   AT+CCHSET=1,1 (manual recv cache), AT+CCHMODE=0, AT+CCHSEND (<=2048 B),
+ *   hand-written HTTP/1.1 POST /api/device/ingest, response read via
+ *   AT+CCHRECV? (FIRST LEN field = session-0 cached length) + AT+CCHRECV.
+ *   Modem AT+HTTP is NOT used (unreliable on this firmware).
+ *
+ * Data: emitPacket JSON is downsampled 20 Hz -> 4 Hz (every 5th packet),
+ * batched 4 readings (~1 POST/s). Bounded queues, drop-oldest. A batch
+ * keeps its seq across retries; the server acks duplicates safely.
+ * seq = bootCount*1000000 + batchCounter, bootCount persisted in NVS
+ * (Preferences), so seq stays monotonic across reboots (<1e6 batches/boot).
+ * phase9-3 (2026-12-16): first hardware POST got HTTP 421 (Misdirected
+ * Request) from Vercel - TLS opened, bearer/PDP fine. 421 = SNI/Host
+ * authority mismatch at the edge. SIM767XX manual V1.02: CSSLCFG has
+ * enableSNI flag only (default 0, already set 1 here), NO sni-hostname
+ * parameter and NO alpn parameter; ciphersuites numeric (0xFFFF=all).
+ * So phase9-3 adds: CSSLCFG readback print once (phase9-2 never checked
+ * those AT replies), User-Agent/Accept headers, full response snippet
+ * print on non-200, and one HTTP/1.0 retry when status is 421.
+ * No SIM identifiers are uploaded. Satellite counts come from the sketch's
+ * own NMEA parsing; HDOP is not available and is never invented.
  */
+#pragma once
 #include <Arduino.h>
-#include <Wire.h>
 #include <HardwareSerial.h>
-#include <stdarg.h>
+#include <Preferences.h>
+#include "secrets.h"          // DEVICE_KEY / DEVICE_TOKEN (git-ignored)
 
-// ============================ USER SETTINGS =================================
-#define SERIAL_BAUD            115200
-#define EMIT_PERIOD_MS         50UL     // JSON rate: 50 ms = 20 Hz (~5 KB/s, fits 115200 baud)
+#ifndef DEVICE_KEY
+#define DEVICE_KEY "kart123"
+#endif
+#ifndef DEVICE_TOKEN
+#define DEVICE_TOKEN "FROM YOUR WEBSITE"
+#endif
+#ifndef VERCEL_BYPASS_SECRET
+#define VERCEL_BYPASS_SECRET "YOUR VERCEL BYPASS KEY( YOU NEED TO CREATE AFTER DEPLOYING WEBSITE ON VERCEL)"
+#endif
 
-// --- MPU6050 (from gandacc.ino) ---
-const int      SDA_PIN          = 13;
-const int      SCL_PIN          = 14;
-const uint32_t I2C_CLOCK_HZ     = 100000;
-const uint32_t SAMPLE_PERIOD_MS = 20;      // 50 Hz internal sampling
-const uint32_t REPORT_PERIOD_MS = 5000;    // "# IMU ..." health line
-const uint8_t  COMM_LOST_LIMIT  = 5;
-const uint32_t RETRY_PERIOD_MS  = 2000;
-const uint32_t STUCK_MS         = 2000;
-const float    QUIET_GYRO_DPS   = 5.0f;
-const float    GRAVITY_MIN_G    = 0.70f;
-const float    GRAVITY_MAX_G    = 1.30f;
+// Provided by the sketch (defined later in the .ino).
+void dbg(const char* fmt, ...);
+void handleLine(String line);
+extern HardwareSerial ModemSerial;
 
-// --- GPS (from gps_gnss.ino) ---
-#define MODEM_RX_PIN         17
-#define MODEM_TX_PIN         18
-#define MODEM_BAUD           115200
-#define TRY_SWAPPED_PINS     1
-#define TRY_OTHER_BAUDS      1
-#define ENABLE_NMEA_STREAM   1      // gives satellites-used (GGA) and in-view (GSV)
-#define MAX_ENABLE_TRIES     3
-#define POLL_INTERVAL_MS     1000UL // original: 2000. 1 s suits a moving vehicle.
-#define FIX_TIMEOUT_MS       (10UL * 60UL * 1000UL)
-#define RETRY_DELAY_MS       10000UL
-#define GPS_SPEED_IS_KNOTS   1      // SIM76xx AT+CGPSINFO speed field is knots. Set 0 if your
-                                    // known-speed test shows it is already km/h.
-// ============================================================================
+#define CLOUD_HOST        "remarkable-swan-b5bcfd.netlify.app"
+#define CLOUD_APN         "jionet"
+#define CLOUD_FW_VERSION  "phase9-5"
+#define CLOUD_MAX_READINGS 16
+#define CLOUD_MAX_LOGS     16
+#define CLOUD_LOG_LEN      160
+#define CLOUD_BATCH_SIZE   4
+#define CLOUD_DOWNSAMPLE   5        // 20 Hz emit -> 4 Hz cloud
 
-SemaphoreHandle_t outMutex, gpsMutex;
-
-// Thread-safe debug line. NOTE: not named logf (clashes with math.h).
-void dbg(const char* fmt, ...) {
-  char b[220];
-  va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof(b), fmt, ap); va_end(ap);
-  if (xSemaphoreTake(outMutex, pdMS_TO_TICKS(200))) {
-    Serial.print("# "); Serial.println(b);
-    xSemaphoreGive(outMutex);
-  }
-}
-
-// ============================================================================
-//  MPU6050  (gandacc.ino logic; motion-test helpers and G-force printing
-//  removed - the PC dashboard now does G-force / filtering / dynamic G)
-// ============================================================================
-const uint8_t REG_SMPLRT_DIV = 0x19, REG_CONFIG = 0x1A, REG_GYRO_CONFIG = 0x1B,
-              REG_ACCEL_CONFIG = 0x1C, REG_ACCEL_XOUT_H = 0x3B,
-              REG_PWR_MGMT_1 = 0x6B, REG_WHO_AM_I = 0x75;
-const uint8_t WHO_AM_I_EXPECTED = 0x68;
-const float ACCEL_LSB_PER_G  = 16384.0f;   // +/-2 g
-const float GYRO_LSB_PER_DPS = 131.0f;     // +/-250 deg/s
-
-struct Sample {
-  uint8_t raw[14];
-  int16_t ax, ay, az, temp, gx, gy, gz;
-  float   axg, ayg, azg, gxd, gyd, gzd, tempC;
+struct CloudReading {
+  uint32_t tsMs; bool fix; bool hasPos;
+  double lat, lon; float alt, speedKmh; int32_t ageMs;
+  int sats, satsView; char gpsState[12];
+  bool hasImu; float ax, ay, az, gx, gy, gz, tempC; char imu[8];
 };
+struct CloudLog { uint32_t tsMs; char severity[10]; char msg[CLOUD_LOG_LEN]; };
 
-uint8_t mpuAddr = 0, whoAmI = 0;
-bool i2cInitOk = false, detectOk = false, whoamiOk = false, whoamiClone = false,
-     readbackOk = false, sensorActive = false, wasLost = false;
-const char* lastProblem = "None";
-uint8_t  lastI2cErr = 0, consecFails = 0;
-uint32_t totalReads = 0, totalFails = 0;
-Sample   cur, nxt;   // (no custom types in function signatures: Arduino's auto-prototypes break)
-bool     haveSample = false;
-uint8_t  prevAxes[12];
-bool     havePrev = false;
-uint32_t identicalCnt = 0;
-bool flagInvalid = false, flagTemp = false, flagAccelRange = false,
-     flagGyroRange = false, flagGravity = false, flagStuck = false;
-uint32_t lastSampleMs = 0, lastRetryMs = 0, lastEmitMs = 0, lastReportMs = 0;
+static CloudReading cloudQ[CLOUD_MAX_READINGS];
+static int cloudQHead = 0, cloudQCount = 0;
+static CloudLog cloudLogs[CLOUD_MAX_LOGS];
+static int cloudLogHead = 0, cloudLogCount = 0;
+static portMUX_TYPE cloudMux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool cloudSuppressLog = false;   // cloud's own dbg() lines
+static uint32_t cloudEmitCount = 0;
 
-const char* i2cErrText(uint8_t e) {
-  switch (e) {
-    case 0:  return "OK";
-    case 1:  return "data too long";
-    case 2:  return "NACK on address";
-    case 3:  return "NACK on data";
-    case 4:  return "unknown bus error";
-    case 5:  return "bus TIMEOUT";
-    case 10: return "short read";
-    default: return "unknown";
-  }
+// ---- log funnel (called from dbg(), any core) ------------------------------
+static const char* cloudSeverity(const char* m) {
+  if (strstr(m, "CRITICAL")) return "CRITICAL";
+  if (strstr(m, "FAIL") || strstr(m, "ERROR") || strstr(m, "LOST")) return "ERROR";
+  if (strstr(m, "WARN")) return "WARNING";
+  if (strstr(m, "OK") || strstr(m, "FIX") || strstr(m, "restored")) return "SUCCESS";
+  return "INFO";
 }
-uint8_t i2cWriteReg(uint8_t addr, uint8_t reg, uint8_t val) {
-  Wire.beginTransmission(addr); Wire.write(reg); Wire.write(val);
-  return Wire.endTransmission();
+void cloudLogEnqueue(const char* msg) {
+  if (cloudSuppressLog || !msg || !msg[0]) return;
+  if (strncmp(msg, "CLOUD", 5) == 0) return;      // don't echo our own status
+  portENTER_CRITICAL(&cloudMux);
+  int idx = (cloudLogHead + cloudLogCount) % CLOUD_MAX_LOGS;
+  if (cloudLogCount == CLOUD_MAX_LOGS) { cloudLogHead = (cloudLogHead + 1) % CLOUD_MAX_LOGS; }
+  else cloudLogCount++;
+  cloudLogs[idx].tsMs = millis();
+  strncpy(cloudLogs[idx].severity, cloudSeverity(msg), sizeof(cloudLogs[idx].severity) - 1);
+  cloudLogs[idx].severity[sizeof(cloudLogs[idx].severity) - 1] = 0;
+  strncpy(cloudLogs[idx].msg, msg, CLOUD_LOG_LEN - 1);
+  cloudLogs[idx].msg[CLOUD_LOG_LEN - 1] = 0;
+  portEXIT_CRITICAL(&cloudMux);
 }
-uint8_t i2cReadRegs(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t len) {
-  Wire.beginTransmission(addr); Wire.write(reg);
-  uint8_t err = Wire.endTransmission(false);
-  if (err != 0) return err;
-  int got = Wire.requestFrom((int)addr, (int)len);
-  if (got != (int)len) { while (Wire.available()) Wire.read(); return 10; }
-  for (uint8_t i = 0; i < len; i++) buf[i] = Wire.read();
-  return 0;
-}
-bool devicePresent(uint8_t addr) { Wire.beginTransmission(addr); return Wire.endTransmission() == 0; }
-
-int scanBus() {
-  int found = 0;
-  for (uint8_t a = 1; a < 127; a++)
-    if (devicePresent(a)) { dbg("I2C device at 0x%02X", a); found++; }
-  if (!found) dbg("I2C scan: no devices found");
-  return found;
-}
-void checkBusLines() {
-  pinMode(SDA_PIN, INPUT_PULLUP); pinMode(SCL_PIN, INPUT_PULLUP); delay(5);
-  bool sda = digitalRead(SDA_PIN), scl = digitalRead(SCL_PIN);
-  dbg("I2C idle: SDA(GPIO%d)=%s SCL(GPIO%d)=%s", SDA_PIN, sda ? "HIGH" : "LOW", SCL_PIN, scl ? "HIGH" : "LOW");
-  if (!sda || !scl) dbg("WARNING: an I2C line is held LOW (short, wrong pin or faulty device)");
+static void cloudDbg(const char* fmt, ...) {
+  char b[200]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof(b), fmt, ap); va_end(ap);
+  cloudSuppressLog = true; dbg("%s", b); cloudSuppressLog = false;
 }
 
-bool initSensor(bool verbose) {
-  detectOk = whoamiOk = whoamiClone = readbackOk = false;
-  mpuAddr = 0; whoAmI = 0;
-
-  if (devicePresent(0x68))      mpuAddr = 0x68;
-  else if (devicePresent(0x69)) mpuAddr = 0x69;
-  if (mpuAddr == 0) {
-    lastProblem = "MPU6050 not detected at 0x68/0x69 (check wiring / SDA-SCL pins)";
-    if (verbose) { dbg("MPU6050 DETECTION: FAIL - %s", lastProblem); scanBus(); }
-    return false;
-  }
-  detectOk = true;
-
-  uint8_t err = i2cReadRegs(mpuAddr, REG_WHO_AM_I, &whoAmI, 1);
-  if (err) {
-    lastProblem = "I2C failure reading WHO_AM_I";
-    if (verbose) dbg("%s: %s", lastProblem, i2cErrText(err));
-    return false;
-  }
-  whoamiOk    = (whoAmI == WHO_AM_I_EXPECTED);
-  whoamiClone = (whoAmI >= 0x70 && whoAmI <= 0x73);
-  if (!whoamiOk && !whoamiClone) {
-    lastProblem = "WHO_AM_I mismatch - not an MPU6050";
-    if (verbose) dbg("WHO_AM_I=0x%02X (expected 0x68): FAIL", whoAmI);
-    return false;
-  }
-
-  i2cWriteReg(mpuAddr, REG_PWR_MGMT_1, 0x80); delay(100);          // reset
-  err  = i2cWriteReg(mpuAddr, REG_PWR_MGMT_1, 0x01); delay(50);    // wake, PLL clock
-  err |= i2cWriteReg(mpuAddr, REG_SMPLRT_DIV,   9);                // 100 Hz
-  err |= i2cWriteReg(mpuAddr, REG_CONFIG,       0x03);             // DLPF 44 Hz
-  err |= i2cWriteReg(mpuAddr, REG_GYRO_CONFIG,  0x00);             // +/-250 dps
-  err |= i2cWriteReg(mpuAddr, REG_ACCEL_CONFIG, 0x00);             // +/-2 g
-  if (err) { lastProblem = "I2C failure configuring sensor"; if (verbose) dbg("%s", lastProblem); return false; }
-
-  uint8_t rb[4], pwr = 0;
-  uint8_t e1 = i2cReadRegs(mpuAddr, REG_CONFIG, rb, 3);
-  uint8_t e2 = i2cReadRegs(mpuAddr, REG_PWR_MGMT_1, &pwr, 1);
-  readbackOk = (e1 == 0 && e2 == 0 && rb[0] == 0x03 && rb[1] == 0x00 && rb[2] == 0x00 && (pwr & 0x40) == 0);
-  if (verbose) dbg("MPU6050 OK addr=0x%02X WHO_AM_I=0x%02X%s readback=%s", mpuAddr, whoAmI,
-                   whoamiOk ? "" : " (clone)", readbackOk ? "PASS" : "FAIL");
-  if (!readbackOk) { lastProblem = "register read-back mismatch"; return false; }
-
-  consecFails = 0; havePrev = false; identicalCnt = 0; haveSample = false;
-  lastProblem = "None";
+// ---- packet field extraction (emitPacket JSON -> flat reading) -------------
+static bool cloudFindNum(const char* json, const char* key, double& out) {
+  const char* p = strstr(json, key);
+  if (!p) return false;
+  p += strlen(key);
+  if (strncmp(p, "null", 4) == 0) return false;
+  out = strtod(p, nullptr);
   return true;
 }
-
-uint8_t readSample() {            // reads into global 'nxt'
-  Sample &s = nxt;
-  uint8_t err = i2cReadRegs(mpuAddr, REG_ACCEL_XOUT_H, s.raw, 14);
-  if (err) return err;
-  s.ax   = (int16_t)((s.raw[0]  << 8) | s.raw[1]);
-  s.ay   = (int16_t)((s.raw[2]  << 8) | s.raw[3]);
-  s.az   = (int16_t)((s.raw[4]  << 8) | s.raw[5]);
-  s.temp = (int16_t)((s.raw[6]  << 8) | s.raw[7]);
-  s.gx   = (int16_t)((s.raw[8]  << 8) | s.raw[9]);
-  s.gy   = (int16_t)((s.raw[10] << 8) | s.raw[11]);
-  s.gz   = (int16_t)((s.raw[12] << 8) | s.raw[13]);
-  s.axg = s.ax / ACCEL_LSB_PER_G;  s.ayg = s.ay / ACCEL_LSB_PER_G;  s.azg = s.az / ACCEL_LSB_PER_G;
-  s.gxd = s.gx / GYRO_LSB_PER_DPS; s.gyd = s.gy / GYRO_LSB_PER_DPS; s.gzd = s.gz / GYRO_LSB_PER_DPS;
-  s.tempC = s.temp / 340.0f + 36.53f;
-  return 0;
+static bool cloudFindStr(const char* json, const char* key, char* out, size_t cap) {
+  const char* p = strstr(json, key);
+  if (!p) return false;
+  p += strlen(key);
+  size_t i = 0;
+  while (p[i] && p[i] != '"' && i < cap - 1) { out[i] = p[i]; i++; }
+  out[i] = 0;
+  return i > 0;
 }
 
-static bool saturated(int16_t v) { return v == 32767 || v == -32768; }
-
-void analyseSample() {            // analyses global 'cur'
-  const Sample &s = cur;
-  bool allZero = true, allFF = true;
-  for (int i = 0; i < 14; i++) { if (s.raw[i] != 0x00) allZero = false; if (s.raw[i] != 0xFF) allFF = false; }
-  if (allZero || allFF) flagInvalid = true;
-  if (s.tempC < -40.0f || s.tempC > 85.0f) flagTemp = true;
-  if (saturated(s.ax) || saturated(s.ay) || saturated(s.az)) flagAccelRange = true;
-  if (saturated(s.gx) || saturated(s.gy) || saturated(s.gz)) flagGyroRange = true;
-  bool quiet = fabsf(s.gxd) < QUIET_GYRO_DPS && fabsf(s.gyd) < QUIET_GYRO_DPS && fabsf(s.gzd) < QUIET_GYRO_DPS;
-  float mag = sqrtf(s.axg * s.axg + s.ayg * s.ayg + s.azg * s.azg);
-  if (quiet && (mag < GRAVITY_MIN_G || mag > GRAVITY_MAX_G)) flagGravity = true;
-  uint8_t axes[12];
-  memcpy(axes, s.raw, 6); memcpy(axes + 6, s.raw + 8, 6);
-  if (havePrev && memcmp(axes, prevAxes, 12) == 0) identicalCnt++; else identicalCnt = 0;
-  memcpy(prevAxes, axes, 12); havePrev = true;
-  if (identicalCnt * SAMPLE_PERIOD_MS >= STUCK_MS) flagStuck = true;
-}
-
-void takeSample() {
-  uint8_t err = readSample();
-  totalReads++;
-  if (err) {
-    totalFails++; consecFails++; lastI2cErr = err;
-    if (consecFails >= COMM_LOST_LIMIT) {
-      sensorActive = false; wasLost = true;
-      lastProblem = "Sensor communication interrupted (cable / power / bus fault)";
+void cellularEnqueue(const char* buf, size_t len) {
+  (void)len;
+  if ((++cloudEmitCount % CLOUD_DOWNSAMPLE) != 0) return;   // 20 Hz -> 4 Hz
+  CloudReading r; memset(&r, 0, sizeof(r));
+  double v;
+  r.tsMs = cloudFindNum(buf, "\"timestamp\":", v) ? (uint32_t)v : millis();
+  r.fix = strstr(buf, "\"fix\":true") != nullptr;
+  double lat, lon;
+  r.hasPos = r.fix && cloudFindNum(buf, "\"latitude\":", lat) && cloudFindNum(buf, "\"longitude\":", lon);
+  if (r.hasPos) {
+    r.lat = lat; r.lon = lon;
+    r.alt = cloudFindNum(buf, "\"altitude\":", v) ? (float)v : 0;
+    r.speedKmh = cloudFindNum(buf, "\"speed\":", v) ? (float)v : 0;
+    r.ageMs = cloudFindNum(buf, "\"age_ms\":", v) ? (int32_t)v : -1;
+  } else r.ageMs = -1;
+  r.sats = cloudFindNum(buf, "\"satellites\":", v) ? (int)v : 0;
+  r.satsView = cloudFindNum(buf, "\"sats_in_view\":", v) ? (int)v : 0;
+  if (!cloudFindStr(buf, "\"state\":\"", r.gpsState, sizeof(r.gpsState))) strcpy(r.gpsState, "INIT");
+  // accelerometer/gyroscope objects both use "x": - search after their keys
+  const char* acc = strstr(buf, "\"accelerometer\":{");
+  const char* gyr = strstr(buf, "\"gyroscope\":{");
+  r.hasImu = acc && gyr;
+  if (r.hasImu) {
+    double x, y, z;
+    if (cloudFindNum(acc, "\"x\":", x) && cloudFindNum(acc, "\"y\":", y) && cloudFindNum(acc, "\"z\":", z)) {
+      r.ax = x; r.ay = y; r.az = z;
     }
-    return;
+    if (cloudFindNum(gyr, "\"x\":", x) && cloudFindNum(gyr, "\"y\":", y) && cloudFindNum(gyr, "\"z\":", z)) {
+      r.gx = x; r.gy = y; r.gz = z;
+    }
+    r.tempC = cloudFindNum(buf, "\"temperature\":", v) ? (float)v : 0;
   }
-  consecFails = 0; cur = nxt; haveSample = true;
-  analyseSample();
+  if (!cloudFindStr(buf, "\"imu\":\"", r.imu, sizeof(r.imu))) strcpy(r.imu, "INIT");
+
+  portENTER_CRITICAL(&cloudMux);
+  int idx = (cloudQHead + cloudQCount) % CLOUD_MAX_READINGS;
+  if (cloudQCount == CLOUD_MAX_READINGS) cloudQHead = (cloudQHead + 1) % CLOUD_MAX_READINGS;  // drop oldest
+  else cloudQCount++;
+  cloudQ[idx] = r;
+  portEXIT_CRITICAL(&cloudMux);
 }
 
-void startSensor(bool verbose) {
-  if (verbose) checkBusLines();
-  sensorActive = initSensor(verbose);
-  if (sensorActive && wasLost) { dbg("IMU communication restored"); wasLost = false; }
-}
-
-const char* imuStatus() {
-  if (!i2cInitOk) return "FAIL";
-  if (!sensorActive) return wasLost ? "LOST" : "FAIL";
-  if (!haveSample) return "INIT";
-  if (flagInvalid || flagTemp) return "FAIL";
-  if (flagStuck) return "STUCK";
-  return "OK";
-}
-
-void reportImu() {
-  dbg("IMU %s reads=%lu errs=%lu%s%s%s%s%s%s %s", imuStatus(), (unsigned long)totalReads, (unsigned long)totalFails,
-      flagInvalid ? " [invalid-data]" : "", flagTemp ? " [temp-range]" : "",
-      flagAccelRange ? " [accel-saturated]" : "", flagGyroRange ? " [gyro-saturated]" : "",
-      flagGravity ? " [rest!=1g]" : "", flagStuck ? " [frozen]" : "",
-      sensorActive ? "" : lastProblem);
-  flagInvalid = flagTemp = flagAccelRange = flagGyroRange = flagGravity = flagStuck = false;
-}
-
-void handleSerialCommands() {            // 's' = re-scan bus and re-init (as in gandacc.ino)
-  while (Serial.available()) {
-    char c = Serial.read();
-    if (c == 's' || c == 'S') { dbg("re-scanning bus and re-initialising"); scanBus(); startSensor(true); }
-  }
-}
-
-// ============================================================================
-//  GPS / GNSS  (gps_gnss.ino logic; runs in its own task)
-// ============================================================================
-HardwareSerial ModemSerial(1);
-
-String   lineBuf, respBuf;
-bool     gotOK = false, gotERR = false, gotExpect = false;
-const char* expectTag = nullptr;
-uint32_t rxBytes = 0, junkBytes = 0;
-uint32_t nmeaLines = 0, lastNmeaMs = 0;
-int      satsInView[5] = {0, 0, 0, 0, 0};
-uint32_t satsSeenMs[5] = {0, 0, 0, 0, 0};
-int      bestSnr = 0, ggaQuality = -1, ggaSats = -1;
-uint32_t ggaMs = 0;
-bool     useNmea = ENABLE_NMEA_STREAM, diagOk = false;
-String   fixCmd = "AT+CGPSINFO", fixTag = "+CGPSINFO:";
-
-struct GpsFix { bool valid = false; double lat = 0, lon = 0, alt = 0, speed = 0; String date, time; };
-
-enum GpsState { GPS_INIT, GPS_WAIT_FIX, GPS_FIX, GPS_FAILED };
-struct GpsShared { GpsState state = GPS_INIT; bool fix = false; double lat = 0, lon = 0, alt = 0, speedKmh = 0;
-                   int sats = 0, inView = 0; uint32_t fixMs = 0; };
-GpsShared gpsPub;
-const char* gpsStateName(int s) {
-  switch (s) { case GPS_INIT: return "INIT"; case GPS_WAIT_FIX: return "NO_FIX"; case GPS_FIX: return "FIX"; default: return "FAILED"; }
-}
-
-int splitCSV(const String& s, String* f, int maxF) {
-  int n = 0, start = 0, len = (int)s.length();
-  for (int i = 0; i <= len && n < maxF; i++)
-    if (i == len || s[i] == ',') { f[n++] = s.substring(start, i); start = i + 1; }
-  return n;
-}
-bool extractTag(const String& text, const char* tag, String& payload) {
-  int p = text.indexOf(tag);
-  if (p < 0) return false;
-  int e = text.indexOf('\n', p);
-  if (e < 0) e = text.length();
-  payload = text.substring(p + strlen(tag), e); payload.trim();
-  return true;
-}
-double nmeaToDeg(const String& s, const String& hemi) {
-  double v = s.toDouble();
-  int deg = (int)(v / 100.0);
-  double d = deg + (v - deg * 100.0) / 60.0;
-  if (hemi == "S" || hemi == "W") d = -d;
-  return d;
-}
-void showResp(const String& s) {
-  int st = 0, len = (int)s.length();
-  while (st < len) {
-    int e = s.indexOf('\n', st); if (e < 0) e = len;
-    String l = s.substring(st, e);
-    if (l.length()) dbg("   > %s", l.c_str());
-    st = e + 1;
-  }
-}
-int talkerIndex(char a, char b) {
-  if (a == 'G' && b == 'P') return 0;
-  if (a == 'G' && b == 'L') return 1;
-  if (a == 'G' && b == 'A') return 2;
-  if ((a == 'G' && b == 'B') || (a == 'B' && b == 'D')) return 3;
-  return 4;
-}
-void handleNmea(const String& l) {
-  nmeaLines++; lastNmeaMs = millis();
-  if (l.length() < 8) return;
-  String type = l.substring(3, 6);
-  if (type == "GSV") {
-    String f[24]; int n = splitCSV(l, f, 24);
-    if (n < 4) return;
-    int idx = talkerIndex(l[1], l[2]);
-    satsInView[idx] = f[3].toInt(); satsSeenMs[idx] = millis();
-    for (int i = 7; i < n; i += 4) { int snr = f[i].toInt(); if (snr > bestSnr) bestSnr = snr; }
-  } else if (type == "GGA") {
-    String f[16]; int n = splitCSV(l, f, 16);
-    if (n < 8) return;
-    ggaQuality = f[6].toInt(); ggaSats = f[7].toInt(); ggaMs = millis();
-  }
-}
-void handleLine(String line) {
-  line.trim();
-  if (!line.length()) return;
-  if (line[0] == '$') { handleNmea(line); return; }
-  respBuf += line; respBuf += '\n';
-  if (line == "OK") gotOK = true;
-  else if (line == "ERROR" || line.startsWith("+CME ERROR") || line.startsWith("+CMS ERROR")) gotERR = true;
-  if (expectTag && line.indexOf(expectTag) >= 0) gotExpect = true;
-}
-void pumpModem() {
-  while (ModemSerial.available()) {
-    int c = ModemSerial.read();
-    if (c < 0) break;
-    rxBytes++;
-    if (c > 126 || (c < 32 && c != '\n' && c != '\r' && c != '\t')) junkBytes++;
-    if (c == '\r') continue;
-    if (c == '\n') { if (lineBuf.length()) handleLine(lineBuf); lineBuf = ""; }
-    else if (lineBuf.length() < 300) lineBuf += (char)c;
-    else lineBuf = "";
-  }
-}
-bool sendAT(const String& cmd, uint32_t timeoutMs, String* out = nullptr, const char* expect = nullptr) {
-  pumpModem();
-  respBuf = ""; gotOK = gotERR = gotExpect = false; expectTag = expect;
-  ModemSerial.print(cmd); ModemSerial.print("\r\n");
+// ---- modem helpers (GPS task only) -----------------------------------------
+// Raw collector: NMEA lines are handed to the sketch's handleLine() so GNSS
+// parsing continues; everything else accumulates for cloud parsing.
+static String cloudCollect(uint32_t timeoutMs, const char* stopToken = nullptr) {
+  String r; String line;
   uint32_t t0 = millis();
   while (millis() - t0 < timeoutMs) {
-    pumpModem();
-    if (gotERR) break;
-    if (gotOK && (!expect || gotExpect)) break;
+    while (ModemSerial.available()) {
+      char c = (char)ModemSerial.read();
+      if (c == '\r') continue;
+      if (c == '\n') {
+        if (line.startsWith("$")) handleLine(line);
+        else if (line.length()) { r += line; r += '\n'; }
+        line = "";
+      } else if (line.length() < 400) line += c;
+    }
+    if (stopToken && r.indexOf(stopToken) >= 0) {
+      // wait for the full line if token ends with ':'
+      if (stopToken[strlen(stopToken) - 1] != ':' ||
+          r.indexOf('\n', r.indexOf(stopToken)) >= 0) break;
+    }
     vTaskDelay(pdMS_TO_TICKS(5));
   }
-  expectTag = nullptr;
-  if (out) *out = respBuf;
-  return gotOK && !gotERR && (!expect || gotExpect);
+  return r;
 }
-
-// +CGPSINFO: lat,N/S,lon,E/W,ddmmyy,hhmmss.s,alt,speed,course   (no fix: ,,,,,,,,)
-GpsFix parsed;                                  // result of parseFix()
-bool parseFix(const String& payload) {
-  parsed = GpsFix();
-  String f[24];
-  int n = splitCSV(payload, f, 24);
-  for (int i = 1; i + 6 < n; i++) {
-    bool nsOk = (f[i] == "N" || f[i] == "S");
-    bool ewOk = (f[i + 2] == "E" || f[i + 2] == "W");
-    if (!nsOk || !ewOk) continue;
-    if (f[i - 1].length() < 4 || f[i + 1].length() < 4) return false;
-    GpsFix &g = parsed;
-    g.lat = nmeaToDeg(f[i - 1], f[i]); g.lon = nmeaToDeg(f[i + 1], f[i + 2]);
-    g.alt = f[i + 5].toDouble(); g.speed = f[i + 6].toDouble();
-    bool plausible = (g.lat >= -90 && g.lat <= 90 && g.lon >= -180 && g.lon <= 180) && !(g.lat == 0.0 && g.lon == 0.0);
-    g.valid = plausible;
-    return plausible;
-  }
-  return false;
+static String cloudAT(const String& cmd, const char* until, uint32_t timeoutMs) {
+  cloudCollect(30);                       // surface pending URCs/NMEA first
+  ModemSerial.print(cmd); ModemSerial.print("\r\n");
+  return cloudCollect(timeoutMs, until);
 }
-
-bool step1_link() {
-  dbg("GPS [1/5] detecting SIM7670G on UART1");
-  const uint32_t bauds[] = {MODEM_BAUD, 9600, 57600, 230400, 460800, 921600};
-  int nPins = TRY_SWAPPED_PINS ? 2 : 1;
-  uint32_t totalBytes = 0, totalJunk = 0;
-  for (int ps = 0; ps < nPins; ps++) {
-    int rx = (ps == 0) ? MODEM_RX_PIN : MODEM_TX_PIN;
-    int tx = (ps == 0) ? MODEM_TX_PIN : MODEM_RX_PIN;
-    int nBaud = (TRY_OTHER_BAUDS && ps == 0) ? 6 : 1;
-    for (int b = 0; b < nBaud; b++) {
-      ModemSerial.end(); vTaskDelay(pdMS_TO_TICKS(20));
-      ModemSerial.begin(bauds[b], SERIAL_8N1, rx, tx);
-      vTaskDelay(pdMS_TO_TICKS(100));
-      while (ModemSerial.available()) ModemSerial.read();
-      rxBytes = 0; junkBytes = 0; lineBuf = "";
-      bool ok = false;
-      for (int t = 0; t < 2 && !ok; t++) ok = sendAT("AT", 700);
-      totalBytes += rxBytes; totalJunk += junkBytes;
-      dbg("  RX=GPIO%d TX=GPIO%d @%lu: %s", rx, tx, (unsigned long)bauds[b], ok ? "REPLY OK" : "no reply");
-      if (ok) {
-        if (ps == 1) dbg("  NOTE: pins had to be swapped - fix MODEM_RX_PIN/MODEM_TX_PIN");
-        return true;
-      }
-    }
-  }
-  if (totalBytes == 0) dbg("  FAIL: zero bytes - modem unpowered, wrong pins, or 4G power DIP switch OFF");
-  else if (totalJunk > 0) dbg("  FAIL: unreadable bytes - baud mismatch");
-  else dbg("  FAIL: bytes but no OK - modem may still be booting");
-  return false;
-}
-bool step2_at() {
-  dbg("GPS [2/5] checking AT");
-  String out; sendAT("ATE0", 1000);
-  bool ok = false;
-  for (int i = 0; i < 5 && !ok; i++) { ok = sendAT("AT", 1000, &out); if (!ok) vTaskDelay(pdMS_TO_TICKS(500)); }
-  if (!ok) { dbg("  FAIL: modem does not answer AT"); return false; }
-  sendAT("ATI", 2000, &out); showResp(out);
-  return true;
-}
-bool step3_support() {
-  dbg("GPS [3/5] checking GNSS command support");
-  String out, p; bool pwrCmd = false;
-  for (int i = 0; i < 3 && !pwrCmd; i++) {
-    sendAT("AT+CGNSSPWR?", 2000, &out);
-    pwrCmd = extractTag(out, "+CGNSSPWR:", p);
-    if (!pwrCmd) vTaskDelay(pdMS_TO_TICKS(500));
-  }
-  if (!pwrCmd) { dbg("  FAIL: AT+CGNSSPWR not supported"); return false; }
-  sendAT("AT+CGPSINFO=?", 2000, &out);
-  if (out.indexOf("+CGPSINFO") >= 0 && !gotERR) { fixCmd = "AT+CGPSINFO"; fixTag = "+CGPSINFO:"; }
-  else {
-    sendAT("AT+CGNSSINFO=?", 2000, &out);
-    if (out.indexOf("+CGNSSINFO") >= 0 && !gotERR) { fixCmd = "AT+CGNSSINFO"; fixTag = "+CGNSSINFO:"; }
-    else dbg("  WARN: no position read-out confirmed; trying AT+CGPSINFO anyway");
-  }
-  dbg("  using %s", fixCmd.c_str());
-  return true;
-}
-bool gnssPowered() {
-  String out, p;
-  return sendAT("AT+CGNSSPWR?", 2000, &out) && extractTag(out, "+CGNSSPWR:", p) && p.toInt() == 1;
-}
-bool step4_enable() {
-  dbg("GPS [4/5] powering GNSS (AT+CGNSSPWR=1)");
-  if (gnssPowered()) { dbg("  already on"); return true; }
-  String out;
-  for (int a = 1; a <= MAX_ENABLE_TRIES; a++) {
-    bool ready = sendAT("AT+CGNSSPWR=1", 20000, &out, "READY");
-    showResp(out);
-    vTaskDelay(pdMS_TO_TICKS(500));
-    if (ready || gnssPowered()) { dbg("  GNSS powered on"); return true; }
+static bool cloudWaitRegistered(uint32_t timeoutMs) {
+  uint32_t t0 = millis();
+  while (millis() - t0 < timeoutMs) {
+    String r = cloudAT("AT+CEREG?", "+CEREG:", 3000);
+    if (r.indexOf(",1") >= 0 || r.indexOf(",5") >= 0) return true;
     vTaskDelay(pdMS_TO_TICKS(2000));
   }
-  dbg("  FAIL: GNSS would not power on");
   return false;
 }
-bool step5_receiver() {
-  dbg("GPS [5/5] checking receiver");
-  String out;
-  if (useNmea) {
-    sendAT("AT+CGNSSTST=1", 2000, &out);
-    sendAT("AT+CGNSSPORTSWITCH=0,1", 2000, &out);
-    vTaskDelay(pdMS_TO_TICKS(500));
-    bool alive = false;
-    for (int i = 0; i < 3 && !alive; i++) alive = sendAT("AT", 1000);
-    if (!alive) { dbg("  WARN: AT stopped after enabling NMEA; disabling NMEA. Set ENABLE_NMEA_STREAM 0 if repeated"); useNmea = false; return false; }
-  }
-  bool resp = false;
-  for (int i = 1; i <= 6 && !resp; i++) {
-    sendAT(fixCmd, 2500, &out);
-    String p; resp = extractTag(out, fixTag.c_str(), p) && !gotERR;
-    if (!resp) vTaskDelay(pdMS_TO_TICKS(1000));
-  }
-  if (!resp) { dbg("  FAIL: receiver does not answer position queries"); return false; }
-  if (useNmea) {
-    uint32_t t0 = millis(); while (millis() - t0 < 5000) { pumpModem(); vTaskDelay(pdMS_TO_TICKS(5)); }
-    dbg("  receiver OK, NMEA sentences in 5 s: %lu", (unsigned long)nmeaLines);
-  }
-  return true;
+static int cloudCsq() {
+  String r = cloudAT("AT+CSQ", "+CSQ:", 3000);
+  int i = r.indexOf("+CSQ:");
+  return i >= 0 ? r.substring(i + 5).toInt() : -1;
 }
-bool runDiagnostics() {
-  dbg("==== GNSS DIAGNOSTIC START ====");
-  if (!step1_link())    { dbg("GPS STATUS: FAILED (cannot talk to SIM7670G)"); return false; }
-  if (!step2_at())      { dbg("GPS STATUS: FAILED (no AT)"); return false; }
-  if (!step3_support()) { dbg("GPS STATUS: FAILED (no GNSS commands)"); return false; }
-  if (!step4_enable())  { dbg("GPS STATUS: FAILED (GNSS will not power on)"); return false; }
-  if (!step5_receiver()){ dbg("GPS STATUS: FAILED (receiver silent)"); return false; }
-  dbg("GPS hardware OK - waiting for satellite fix (antenna OUTDOORS, clear sky)");
+
+// ---- cloud state -------------------------------------------------------------
+static bool cloudInitDone = false, cloudBearerUp = false, cloudInfoSent = false;
+static uint32_t cloudSeqBase = 0, cloudBatchCounter = 0;
+static uint32_t cloudNextTryMs = 0, cloudBackoffMs = 5000;
+static String cloudPendingBody;           // batch retained until acked
+static uint32_t cloudPendingSeq = 0;
+static int cloudPendingReadings = 0, cloudPendingLogs = 0;
+static uint32_t cloudLastLogFlushMs = 0;
+static bool cloudSslCfgPrinted = false;
+static int cloudLastHttpStatus = 0;
+
+// Placeholder left in secrets.h counts as missing, not as a real token:
+// otherwise Serial would say token=set and every POST would 401.
+static bool cloudTokenSet() {
+  return DEVICE_TOKEN[0] &&
+         strcmp(DEVICE_TOKEN, "PASTE_DEVICE_TOKEN_FROM_ADMIN_CREDENTIAL_HERE") != 0;
+}
+
+static void cloudInit() {
+  cloudInitDone = true;
+  Preferences prefs;
+  if (prefs.begin("kartcloud", false)) {
+    uint32_t boot = prefs.getUInt("boot", 0) + 1;
+    prefs.putUInt("boot", boot);
+    prefs.end();
+    cloudSeqBase = boot * 1000000UL;
+  } else {
+    cloudSeqBase = (millis() / 1000) * 1000UL;   // fallback, documented
+  }
+  cloudDbg("CLOUD init device=%s seqBase=%lu token=%s", DEVICE_KEY,
+           (unsigned long)cloudSeqBase, cloudTokenSet() ? "set" : "MISSING (secrets.h)");
+}
+static bool cloudBearer() {
+  if (cloudBearerUp) return true;
+  if (!cloudWaitRegistered(30000)) { cloudDbg("CLOUD no LTE registration"); return false; }
+  // PDP context: IPV4V6 + jionet ONLY (PDP "IP" is denied on this SIM).
+  // No CFUN cycle: GNSS is already powered by the sketch diagnostics.
+  cloudAT("AT+CGACT=0,1", "OK", 10000);
+  cloudAT(String("AT+CGDCONT=1,\"IPV4V6\",\"") + CLOUD_APN + "\"", "OK", 5000);
+  String r = cloudAT("AT+CGACT=1,1", "OK", 30000);
+  if (r.indexOf("OK") < 0 && r.indexOf("ERROR") >= 0) {
+    cloudDbg("CLOUD PDP activation failed");
+    return false;
+  }
+  cloudBearerUp = true;
+  cloudDbg("CLOUD bearer up APN=%s CSQ=%d", CLOUD_APN, cloudCsq());
   return true;
 }
 
-void publishGps(int st, bool fix, bool useParsed) {   // useParsed: copy position from 'parsed'
-  uint32_t now = millis(); int used = -1, view = 0; bool fresh = false;
-  if (ggaMs && now - ggaMs < 15000 && ggaSats >= 0) used = ggaSats;
-  for (int i = 0; i < 5; i++) if (satsSeenMs[i] && now - satsSeenMs[i] < 15000) { view += satsInView[i]; fresh = true; }
-  if (xSemaphoreTake(gpsMutex, pdMS_TO_TICKS(50))) {
-    gpsPub.state = (GpsState)st; gpsPub.fix = fix;
-    gpsPub.sats = used >= 0 ? used : 0; gpsPub.inView = fresh ? view : 0;
-    if (fix && useParsed) {
-      gpsPub.lat = parsed.lat; gpsPub.lon = parsed.lon; gpsPub.alt = parsed.alt;
-      gpsPub.speedKmh = parsed.speed * (GPS_SPEED_IS_KNOTS ? 1.852 : 1.0);
-      gpsPub.fixMs = now;
+static void cloudJsonEscape(String& out, const char* s) {
+  for (; *s; s++) {
+    if (*s == '"' || *s == '\\') { out += '\\'; out += *s; }
+    else if ((uint8_t)*s < 0x20) out += ' ';
+    else out += *s;
+  }
+}
+
+// Build one batch body from queues. Returns false if nothing to send.
+static bool cloudBuildBatch() {
+  CloudReading rs[CLOUD_BATCH_SIZE]; int nR = 0;
+  CloudLog ls[8]; int nL = 0;
+  portENTER_CRITICAL(&cloudMux);
+  while (nR < CLOUD_BATCH_SIZE && cloudQCount > 0) {
+    rs[nR++] = cloudQ[cloudQHead];
+    cloudQHead = (cloudQHead + 1) % CLOUD_MAX_READINGS; cloudQCount--;
+  }
+  // Log budget keeps total request <=1900 B (CCHSEND cap 2048):
+  // readings ~240 B each + status/device_info reserve ~450 B + headers ~220 B.
+  int logBudget = 1050 - nR * 240;
+  while (nL < 8 && cloudLogCount > 0) {
+    int cost = (int)strlen(cloudLogs[cloudLogHead].msg) + 80;
+    if (cost > logBudget && nL > 0) break;
+    logBudget -= cost;
+    ls[nL++] = cloudLogs[cloudLogHead];
+    cloudLogHead = (cloudLogHead + 1) % CLOUD_MAX_LOGS; cloudLogCount--;
+  }
+  portEXIT_CRITICAL(&cloudMux);
+  if (nR == 0 && nL == 0) return false;
+
+  cloudPendingSeq = cloudSeqBase + (++cloudBatchCounter);
+  cloudPendingReadings = nR; cloudPendingLogs = nL;
+  String b;
+  b.reserve(1500);
+  b += "{\"device_key\":\""; b += DEVICE_KEY;
+  b += "\",\"seq\":"; b += String(cloudPendingSeq);
+  b += ",\"readings\":[";
+  for (int i = 0; i < nR; i++) {
+    const CloudReading& r = rs[i];
+    char tmp[340];
+    if (r.hasPos)
+      snprintf(tmp, sizeof(tmp),
+        "%s{\"ts_ms\":%lu,\"fix\":true,\"lat\":%.6f,\"lon\":%.6f,\"alt\":%.1f,\"speed\":%.2f,"
+        "\"gps_age_ms\":%ld,\"sats\":%d,\"sats_in_view\":%d,\"gps_state\":\"%s\"",
+        i ? "," : "", (unsigned long)r.tsMs, r.lat, r.lon, r.alt, r.speedKmh,
+        (long)r.ageMs, r.sats, r.satsView, r.gpsState);
+    else
+      snprintf(tmp, sizeof(tmp),
+        "%s{\"ts_ms\":%lu,\"fix\":false,\"lat\":null,\"lon\":null,\"alt\":null,\"speed\":null,"
+        "\"gps_age_ms\":null,\"sats\":%d,\"sats_in_view\":%d,\"gps_state\":\"%s\"",
+        i ? "," : "", (unsigned long)r.tsMs, r.sats, r.satsView, r.gpsState);
+    b += tmp;
+    if (r.hasImu) {
+      snprintf(tmp, sizeof(tmp),
+        ",\"ax\":%.4f,\"ay\":%.4f,\"az\":%.4f,\"gx\":%.3f,\"gy\":%.3f,\"gz\":%.3f,"
+        "\"temp_c\":%.2f,\"imu_status\":\"%s\"}",
+        r.ax, r.ay, r.az, r.gx, r.gy, r.gz, r.tempC, r.imu);
+    } else {
+      snprintf(tmp, sizeof(tmp), ",\"imu_status\":\"%s\"}", r.imu);
     }
-    xSemaphoreGive(gpsMutex);
+    b += tmp;
   }
+  b += "],\"logs\":[";
+  for (int i = 0; i < nL; i++) {
+    b += i ? ",{" : "{";
+    b += "\"ts_ms\":"; b += String(ls[i].tsMs);
+    b += ",\"severity\":\""; b += ls[i].severity;
+    b += "\",\"source\":\"firmware\",\"message\":\"";
+    cloudJsonEscape(b, ls[i].msg);
+    b += "\"}";
+  }
+  b += "],\"status\":{";
+  int csq = cloudCsq();
+  char tmp[220];
+  snprintf(tmp, sizeof(tmp),
+    "\"uptime_ms\":%lu,\"free_heap_bytes\":%lu,\"csq\":%s,\"apn\":\"%s\","
+    "\"registration\":\"LTE\",\"gps_fix\":%s,\"imu_status\":\"%s\","
+    "\"firmware_version\":\"%s\"}",
+    (unsigned long)millis(), (unsigned long)ESP.getFreeHeap(),
+    csq >= 0 ? String(csq).c_str() : "null", CLOUD_APN,
+    (nR && rs[nR - 1].fix) ? "true" : "false",
+    nR ? rs[nR - 1].imu : "INIT", CLOUD_FW_VERSION);
+  b += tmp;
+  if (!cloudInfoSent) {
+    snprintf(tmp, sizeof(tmp),
+      ",\"device_info\":{\"chip_model\":\"%s\",\"chip_revision\":%d,"
+      "\"flash_size_bytes\":%lu,\"psram_bytes\":%lu,"
+      "\"modem_model\":\"SIM7670G-MNGV\"}",
+      ESP.getChipModel(), (int)ESP.getChipRevision(),
+      (unsigned long)ESP.getFlashChipSize(), (unsigned long)ESP.getPsramSize());
+    b += tmp;
+  }
+  b += "}";
+  cloudPendingBody = b;
+  return true;
 }
 
-uint32_t monStart = 0, lastPoll = 0, lastGpsLog = 0;
-int      fixStreak = 0, errStreak = 0;
-bool     everFixed = false;
+// One HTTPS POST attempt. True only on HTTP 200 with ack ok:true.
+// http10=true is the 421 fallback variant (same batch/seq, HTTP/1.0).
+static bool cloudPostAttempt(bool http10) {
+  cloudLastHttpStatus = 0;
+  const String& body = cloudPendingBody;
+  String req;
+  req.reserve(body.length() + 512);
+  req += http10 ? "POST /.netlify/functions/ingest HTTP/1.0\r\nHost: "
+                : "POST /.netlify/functions/ingest HTTP/1.1\r\nHost: ";
+  req += CLOUD_HOST;
+  req += "\r\nUser-Agent: kart123-phase9/5\r\nAccept: application/json";
+  req += "\r\nContent-Type: application/json\r\nX-Device-Key: "; req += DEVICE_KEY;
+  req += "\r\nX-Device-Token: "; req += DEVICE_TOKEN;
+  req += "\r\nContent-Length: "; req += String(body.length());
+  req += "\r\nConnection: close\r\n\r\n"; req += body;
+  if (req.length() > 1900) { cloudDbg("CLOUD request too large %u B, dropping batch", req.length()); return true; }
 
-void monitorTick() {
-  pumpModem();
+  // Proven diag sequence (cch_http_diag3 / RESULT6).
+  cloudAT("AT+CSSLCFG=\"sslversion\",0,4", "OK", 3000);
+  cloudAT("AT+CSSLCFG=\"authmode\",0,0", "OK", 3000);
+  cloudAT("AT+CSSLCFG=\"ignorelocaltime\",0,1", "OK", 3000);
+  cloudAT("AT+CSSLCFG=\"negotiatetime\",0,60", "OK", 3000);
+  cloudAT("AT+CSSLCFG=\"enableSNI\",0,1", "OK", 3000);
+  if (!cloudSslCfgPrinted) {
+    // Verify the settings actually stuck (phase9-2 never checked the
+    // CSSLCFG replies). Readback fields: ctx,sslversion,authmode,
+    // ignoreltime,negotiatetime,ca,clientcert,clientkey,enableSNI,
+    // ciphersuites. enableSNI must read 1.
+    cloudSslCfgPrinted = true;
+    String cfg = cloudAT("AT+CSSLCFG=0", "+CSSLCFG:", 3000);
+    int ci = cfg.indexOf("+CSSLCFG:");
+    String line = ci >= 0 ? cfg.substring(ci, cfg.indexOf('\n', ci)) : String("(no readback)");
+    cloudDbg("CLOUD sslcfg %s", line.c_str());
+  }
+  cloudAT("AT+CCHSET=1,1", "OK", 3000);
+  cloudAT("AT+CCHMODE=0", "OK", 3000);
+  cloudAT("AT+CCHSTART", "+CCHSTART:", 30000);
+  cloudAT("AT+CCHSSLCFG=0,0", "OK", 3000);
+  String open = cloudAT(String("AT+CCHOPEN=0,\"") + CLOUD_HOST + "\",443,2", "+CCHOPEN:", 70000);
+  if (open.indexOf("+CCHOPEN: 0,0") < 0) {
+    cloudDbg("CLOUD TLS open failed");
+    cloudAT("AT+CCHSTOP", "+CCHSTOP:", 10000);
+    return false;
+  }
+  ModemSerial.print(String("AT+CCHSEND=0,") + String(req.length()) + "\r\n");
+  String prompt = cloudCollect(10000, ">");
+  if (prompt.indexOf('>') < 0) {
+    cloudDbg("CLOUD no CCHSEND prompt");
+    cloudAT("AT+CCHCLOSE=0", "+CCHCLOSE:", 10000);
+    cloudAT("AT+CCHSTOP", "+CCHSTOP:", 10000);
+    return false;
+  }
+  ModemSerial.print(req);                    // exact bytes, no extra CRLF
+  String all = cloudCollect(15000, "+CCHSEND:");
+  uint32_t t0 = millis();
+  while (millis() - t0 < 30000) {
+    String urc = cloudCollect(800);
+    if (urc.length()) all += urc;
+    String q = cloudAT("AT+CCHRECV?", "+CCHRECV:", 5000);
+    int i = q.indexOf("+CCHRECV: LEN,");
+    int cached = 0;
+    if (i >= 0) cached = q.substring(i + 14).toInt();   // FIRST field = session 0 length
+    if (cached > 0) {
+      String data = cloudAT("AT+CCHRECV=0,2048", "OK", 8000);
+      all += data;
+      // NOTE: cloudCollect() strips '\r' and drops empty lines, so the
+      // raw "\r\n\r\n" header terminator never appears in `all`. The
+      // JSON body's "ok" field is the reliable end-of-response marker
+      // for this endpoint (present in both ack and error replies).
+      if (all.indexOf("HTTP/") >= 0 && all.indexOf("\"ok\"") >= 0) break;
+    }
+    if (all.indexOf("PEER_CLOSED") >= 0 && all.indexOf("HTTP/") >= 0) break;
+  }
+  cloudAT("AT+CCHCLOSE=0", "+CCHCLOSE:", 10000);
+  cloudAT("AT+CCHSTOP", "+CCHSTOP:", 10000);
+
+  int hi = all.indexOf("HTTP/");
+  int status = hi >= 0 ? all.substring(hi + 9).toInt() : 0;
+  bool ok = status == 200 && all.indexOf("\"ok\":true") >= 0;
+  cloudDbg("CLOUD POST seq=%lu readings=%d logs=%d -> HTTP %d %s%s",
+           (unsigned long)cloudPendingSeq, cloudPendingReadings,
+           cloudPendingLogs, status, ok ? "ACK" : "no-ack",
+           http10 ? " (http1.0)" : "");
+  if (!ok) {
+    // Print Vercel's own reason: status line + headers/body snippet,
+    // ~300 chars in dbg()-sized chunks. Response only - the request
+    // (and token) is never printed. Newlines flattened to ' | '.
+    String snip = hi >= 0 ? all.substring(hi) : all;
+    snip.replace("\r", "");
+    snip.replace("\n", " | ");
+    if (snip.length() > 300) snip = snip.substring(0, 300);
+    for (unsigned i = 0; i < snip.length(); i += 150)
+      cloudDbg("CLOUD resp %s", snip.substring(i, i + 150).c_str());
+    if (!snip.length()) cloudDbg("CLOUD resp (empty)");
+  }
+  if (status == 401) cloudDbg("CLOUD 401: check DEVICE_TOKEN in secrets.h / credential revoked");
+  cloudLastHttpStatus = status;
+  return ok;
+}
+
+// 421 = edge rejected the connection's authority (SNI/Host). Retry the
+// same batch once as HTTP/1.0 on a fresh TLS connection; if that also
+// 421s, the CLOUD resp lines above carry Vercel's exact reason.
+static bool cloudPost() {
+  if (cloudPostAttempt(false)) return true;
+  if (cloudLastHttpStatus == 421) {
+    cloudDbg("CLOUD 421: retrying same batch as HTTP/1.0");
+    return cloudPostAttempt(true);
+  }
+  return false;
+}
+
+// Called from gpsTask after monitorTick(). Never blocks the IMU loop;
+// worst case it delays the next GNSS poll while an upload runs.
+void cellurTrick() {
+  if (!cloudInitDone) cloudInit();   // prints token=set/MISSING once
+  if (!cloudTokenSet()) return;
   uint32_t now = millis();
-  if (now - lastPoll < POLL_INTERVAL_MS) return;
-  lastPoll = now;
-  if (monStart == 0) monStart = now;
+  if ((int32_t)(now - cloudNextTryMs) < 0) return;
 
-  String out, p;
-  sendAT(fixCmd, 2500, &out);
-  bool has = extractTag(out, fixTag.c_str(), p) && !gotERR;
-  if (!has) {
-    errStreak++; fixStreak = 0;
-    if (errStreak >= 3) {
-      dbg("GPS receiver stopped responding - re-enabling GNSS");
-      publishGps(GPS_FAILED, false, false);
-      if (!step4_enable()) { diagOk = false; return; }
-      errStreak = 0;
-    }
+  if (!cloudPendingBody.length()) {
+    int q, l;
+    portENTER_CRITICAL(&cloudMux); q = cloudQCount; l = cloudLogCount; portEXIT_CRITICAL(&cloudMux);
+    bool logFlush = l > 0 && now - cloudLastLogFlushMs > 10000;
+    if (q < CLOUD_BATCH_SIZE && !logFlush) return;
+    if (!cloudBuildBatch()) return;
+    cloudLastLogFlushMs = now;
+  }
+  if (!cloudBearer()) {
+    cloudNextTryMs = now + cloudBackoffMs;
+    cloudBackoffMs = min<uint32_t>(cloudBackoffMs * 2, 60000);
     return;
   }
-  errStreak = 0;
-
-  parseFix(p);
-  GpsFix &g = parsed;
-  if (g.valid) {
-    fixStreak++;
-    if (fixStreak < 2) return;                    // original rule: confirm on 2 consecutive reads
-    everFixed = true;
-    publishGps(GPS_FIX, true, true);
-    if (now - lastGpsLog > 10000UL) { lastGpsLog = now; dbg("GPS FIX %.6f,%.6f alt=%.1f", g.lat, g.lon, g.alt); }
+  if (cloudPost()) {
+    cloudPendingBody = "";
+    cloudInfoSent = true;
+    cloudBackoffMs = 5000;
+    cloudNextTryMs = now + 200;              // pace ~1 batch/s with build time
   } else {
-    fixStreak = 0;
-    bool timedOut = !everFixed && (now - monStart > FIX_TIMEOUT_MS);
-    publishGps(timedOut ? GPS_FAILED : GPS_WAIT_FIX, false, false);
-    if (now - lastGpsLog > 10000UL) {
-      lastGpsLog = now;
-      dbg("GPS %s (receiver answers, no position) sats used=%d in view=%d", timedOut ? "FAILED - no fix" : "waiting for fix",
-          ggaSats, gpsPub.inView);
-    }
-  }
-}
-void gpsTask(void*) {
-  vTaskDelay(pdMS_TO_TICKS(3000));               // let the modem finish booting (as original)
-  for (;;) {
-    if (!diagOk) {
-      diagOk = runDiagnostics();
-      if (!diagOk) {
-        publishGps(GPS_FAILED, false, false);
-        dbg("GPS diagnostic retry in %lu s", (unsigned long)(RETRY_DELAY_MS / 1000));
-        vTaskDelay(pdMS_TO_TICKS(RETRY_DELAY_MS));
-        continue;
-      }
-      monStart = 0; lastPoll = 0; fixStreak = 0; errStreak = 0; everFixed = false;
-      publishGps(GPS_WAIT_FIX, false, false);
-    }
-    monitorTick();
-    cellurTrick();   // <--ADDED
-    vTaskDelay(pdMS_TO_TICKS(10));
+    cloudBearerUp = false;                   // re-check bearer next attempt
+    cloudNextTryMs = now + cloudBackoffMs;   // same seq/body retried (dup-safe)
+    cloudBackoffMs = min<uint32_t>(cloudBackoffMs * 2, 60000);
   }
 }
 
-// ============================================================================
-//  JSON PACKET
-// ============================================================================
-void emitPacket() {
-  static GpsShared g;
-  if (xSemaphoreTake(gpsMutex, pdMS_TO_TICKS(20))) { g = gpsPub; xSemaphoreGive(gpsMutex); }
-  uint32_t now = millis();
-  char b[480]; size_t n = 0;
-  n += snprintf(b + n, sizeof(b) - n, "{\"timestamp\":%lu,\"gps\":{\"fix\":%s,", (unsigned long)now, g.fix ? "true" : "false");
-  if (g.fix)
-    n += snprintf(b + n, sizeof(b) - n, "\"latitude\":%.6f,\"longitude\":%.6f,\"altitude\":%.1f,\"speed\":%.2f,\"age_ms\":%lu,",
-                  g.lat, g.lon, g.alt, g.speedKmh, (unsigned long)(now - g.fixMs));
-  else
-    n += snprintf(b + n, sizeof(b) - n, "\"latitude\":null,\"longitude\":null,\"altitude\":null,\"speed\":null,\"age_ms\":null,");
-  n += snprintf(b + n, sizeof(b) - n, "\"satellites\":%d,\"sats_in_view\":%d,\"state\":\"%s\"},", g.sats, g.inView, gpsStateName((int)g.state));
-  if (sensorActive && haveSample)
-    n += snprintf(b + n, sizeof(b) - n,
-                  "\"accelerometer\":{\"x\":%.4f,\"y\":%.4f,\"z\":%.4f},\"gyroscope\":{\"x\":%.3f,\"y\":%.3f,\"z\":%.3f},\"temperature\":%.2f,",
-                  cur.axg, cur.ayg, cur.azg, cur.gxd, cur.gyd, cur.gzd, cur.tempC);
-  else
-    n += snprintf(b + n, sizeof(b) - n, "\"accelerometer\":null,\"gyroscope\":null,\"temperature\":null,");
-  n += snprintf(b + n, sizeof(b) - n, "\"status\":{\"imu\":\"%s\"}}", imuStatus());
-
-  uint8_t cs = 0;
-  for (size_t i = 0; i < n && i < sizeof(b); i++) cs ^= (uint8_t)b[i];
-  cellularEnqueue(b, n);     // <-- ADDED
-  if (xSemaphoreTake(outMutex, pdMS_TO_TICKS(50))) {
-    Serial.write((const uint8_t*)b, n);
-    Serial.printf("*%02X\n", cs);
-    xSemaphoreGive(outMutex);
-  }
-}
-
-// ============================================================================
-void setup() {
-  Serial.begin(SERIAL_BAUD);
-  uint32_t t0 = millis();
-  while (!Serial && millis() - t0 < 3000) delay(10);
-  delay(300);
-  outMutex = xSemaphoreCreateMutex();
-  gpsMutex = xSemaphoreCreateMutex();
-
-  dbg("INTEGRATED TELEMETRY - ESP32-S3-SIM7670G-4G (MPU6050 SDA=%d SCL=%d, modem RX=%d TX=%d)", SDA_PIN, SCL_PIN, MODEM_RX_PIN, MODEM_TX_PIN);
-  checkBusLines();
-  i2cInitOk = Wire.begin(SDA_PIN, SCL_PIN);
-  if (i2cInitOk) { Wire.setClock(I2C_CLOCK_HZ); Wire.setTimeOut(100); }
-  else dbg("I2C INIT FAIL: invalid SDA/SCL pins");
-  if (i2cInitOk) sensorActive = initSensor(true);
-  lastRetryMs = millis();
-
-  xTaskCreatePinnedToCore(gpsTask, "gps", 8192, NULL, 1, NULL, 0);
-}
-
-void loop() {
-  handleSerialCommands();
-  uint32_t now = millis();
-
-  if (sensorActive) {
-    if (now - lastSampleMs >= SAMPLE_PERIOD_MS) { lastSampleMs = now; takeSample(); }
-  } else if (i2cInitOk && now - lastRetryMs >= RETRY_PERIOD_MS) {
-    lastRetryMs = now; startSensor(false);
-  }
-  if (now - lastEmitMs >= EMIT_PERIOD_MS)   { lastEmitMs = now;   emitPacket(); }
-  if (now - lastReportMs >= REPORT_PERIOD_MS) { lastReportMs = now; reportImu(); }
-  delay(1);
-}
