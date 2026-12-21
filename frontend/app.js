@@ -44,6 +44,7 @@ async function checkSession() {
 function showLogin() {
   me = null;
   stopPolling();
+  if (window.KartGForce) KartGForce.resetSession(); // clear browser-only G/lap session
   $('loginView').classList.remove('hidden');
   $('appView').classList.add('hidden');
   $('mainNav').classList.add('hidden');
@@ -182,6 +183,9 @@ async function pollLive() {
   }
   $('devLog').textContent = (data.logs || []).slice().reverse()
     .map(l => '[' + l.severity + '] ' + l.message).join('\n') || '(no logs yet)';
+  // Browser-only G-force / laps / CSV module (gforce.js); read-only hook.
+  if (window.KartGForce) KartGForce.onLive(data, selectedKey,
+    (devices.find(d => d.device_key === selectedKey) || {}).permissions, me && me.role);
 }
 function startPolling() {
   stopPolling();

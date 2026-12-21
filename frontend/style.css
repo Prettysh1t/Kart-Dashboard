@@ -92,3 +92,22 @@ input[type=email],input[type=password],input:not([type]){background:var(--panel2
 .flags{display:flex;flex-wrap:wrap;gap:12px;color:var(--mut);font-size:13px}
 .tokenbox{display:block;background:var(--panel2);border:1px solid var(--warn);border-radius:6px;padding:10px;margin:8px 0;font-family:var(--mono);word-break:break-all}
 #view-live,#view-logs,#view-admin{display:grid;gap:14px}
+
+/* G-force / lap counter / CSV recording (browser-only session features) */
+.gf-grid{display:grid;grid-template-columns:minmax(240px,380px) 1fr;gap:14px;align-items:start}
+.gf-big{display:grid;gap:4px}
+.gf-big label{font-size:11px;color:var(--mut);letter-spacing:.14em}
+.gf-big b{font:700 52px var(--mono);color:var(--g);font-variant-numeric:tabular-nums;line-height:1.05}
+.gf-big b u{text-decoration:none;font-size:18px;color:var(--mut)}
+.gf-big small{color:var(--mut)}
+#gf-lap-count{color:var(--acc)}
+.gf-bar{height:12px;background:#1b2538;border:1px solid var(--line);border-radius:6px;overflow:hidden}
+#gf-barfill{height:100%;width:0;background:var(--ok);transition:width .25s linear,background .2s}
+.gf-stats{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.gf-stats small{grid-column:1/-1}
+.gf-canvas{width:100%;height:160px;display:block;margin-top:10px;background:var(--panel2);border-radius:8px}
+.gf-controls{margin-top:10px}
+.gf-strip{grid-template-columns:repeat(2,1fr);margin-bottom:4px}
+#gf-gcard.stale{opacity:.55}
+#gf-note,#gf-rec-skipped,#gf-export-note{display:block}
+@media (max-width:900px){.gf-grid{grid-template-columns:1fr}.gf-big b{font-size:40px}.gf-canvas{height:130px}}
